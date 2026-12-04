@@ -14,70 +14,152 @@ globalThis.stmpGenerateInterceptor = function stmpGenerateInterceptor(_chat, _co
 function mountPanel() {
   const doc = globalThis.document;
   if (!doc || doc.getElementById('stmp-root')) return;
-  const container = doc.createElement('section');
+  const container = doc.createElement('dialog');
   container.id = 'stmp-root';
   container.className = 'stmp-container';
+  container.setAttribute('aria-labelledby', 'stmp-title');
+  container.setAttribute('closedby', 'any');
   container.innerHTML = `
-    <details open>
-      <summary>多人联机</summary>
+      <header class="stmp-header">
+        <div class="stmp-heading">
+          <i class="stmp-heading-icon fa-solid fa-people-group" aria-hidden="true"></i>
+          <h2 id="stmp-title">多人联机</h2>
+        </div>
+        <button type="button" class="stmp-btn stmp-icon-btn" id="stmp-close-panel" aria-label="关闭" title="关闭" autofocus>
+          <i class="fa-solid fa-xmark" aria-hidden="true"></i>
+        </button>
+      </header>
       <div class="stmp-body">
+        <div class="stmp-error" id="stmp-error" role="alert"></div>
         <div class="stmp-section" id="stmp-connect-section">
-          <label>房间服务 WS/WSS<input class="stmp-input" id="stmp-ws-url" value="ws://127.0.0.1:8787"></label>
-          <label>显示名<input class="stmp-input" id="stmp-display-name" maxlength="60"></label>
-          <label><input id="stmp-share-persona" type="checkbox"> 共享当前 Persona 的名称和描述</label>
-          <label>房间名称<input class="stmp-input" id="stmp-room-name" maxlength="80" value="联机冒险房间"></label>
-          <label>房间密码（可选）<input class="stmp-input" id="stmp-password" type="password" autocomplete="off" maxlength="128"></label>
-          <div class="stmp-row">
-            <button type="button" class="stmp-btn" id="stmp-create-btn">创建房间</button>
-            <input class="stmp-input" id="stmp-invite-input" aria-label="邀请码" placeholder="邀请码">
-            <button type="button" class="stmp-btn" id="stmp-join-btn">加入</button>
+          <div class="stmp-card stmp-section">
+            <label class="stmp-field">房间服务
+              <input class="stmp-input stmp-mono" id="stmp-ws-url" value="ws://127.0.0.1:8787" inputmode="url" spellcheck="false">
+            </label>
+            <div class="stmp-fields">
+              <label class="stmp-field">显示名<input class="stmp-input" id="stmp-display-name" maxlength="60"></label>
+              <label class="stmp-field">房间密码 <small>可选</small><input class="stmp-input" id="stmp-password" type="password" autocomplete="off" maxlength="128"></label>
+            </div>
+            <label class="stmp-check"><input id="stmp-share-persona" type="checkbox"> 共享当前 Persona 的名称和描述</label>
           </div>
-          <label>导入剧情存档（新房间）<input type="file" id="stmp-import-file" accept="application/json,.json"></label>
-          <button type="button" class="stmp-btn" id="stmp-import-btn">从存档开房</button>
+          <div class="stmp-fields stmp-connect-actions">
+            <div class="stmp-card stmp-section">
+              <label class="stmp-field">邀请码<input class="stmp-input stmp-mono" id="stmp-invite-input" placeholder="输入房主的邀请码" spellcheck="false" autocapitalize="characters"></label>
+              <button type="button" class="stmp-btn stmp-btn-primary" id="stmp-join-btn">
+                <i class="fa-solid fa-arrow-right-to-bracket" aria-hidden="true"></i> 加入房间
+              </button>
+            </div>
+            <div class="stmp-card stmp-section">
+              <label class="stmp-field">房间名称<input class="stmp-input" id="stmp-room-name" maxlength="80" value="联机冒险房间"></label>
+              <button type="button" class="stmp-btn" id="stmp-create-btn">
+                <i class="fa-solid fa-plus" aria-hidden="true"></i> 创建房间
+              </button>
+            </div>
+          </div>
+          <details class="stmp-fold">
+            <summary><i class="fa-solid fa-box-archive" aria-hidden="true"></i> 从存档开房</summary>
+            <div class="stmp-fold-body stmp-section">
+              <label class="stmp-field">剧情存档<input class="stmp-input" type="file" id="stmp-import-file" accept="application/json,.json"></label>
+              <div class="stmp-row"><button type="button" class="stmp-btn" id="stmp-import-btn">导入并创建房间</button></div>
+            </div>
+          </details>
         </div>
         <div class="stmp-section stmp-hidden" id="stmp-room-section">
-          <div class="stmp-status-bar" id="stmp-status-bar" role="status"></div>
-          <div class="stmp-members" id="stmp-members"></div>
-          <div class="stmp-composer" id="stmp-composer" hidden>
-            <span class="stmp-composer-status" id="stmp-composer-status" role="status"></span>
-            <div class="stmp-composer-actions">
-              <button type="button" class="stmp-btn stmp-btn-sm" id="stmp-unready-btn">撤回</button>
-              <button type="button" class="stmp-btn stmp-btn-sm" id="stmp-pass-btn">跳过本轮</button>
+          <section class="stmp-room-card stmp-section" id="stmp-status-bar" aria-labelledby="stmp-room-title">
+            <div class="stmp-room-heading">
+              <div class="stmp-room-identity">
+                <h3 id="stmp-room-title"></h3>
+                <div class="stmp-badges">
+                  <span class="stmp-tag stmp-connection" id="stmp-connection"></span>
+                  <span class="stmp-tag" id="stmp-phase"></span>
+                  <span class="stmp-tag" id="stmp-locked" hidden>已锁房</span>
+                </div>
+              </div>
+              <div class="stmp-invite" id="stmp-invite" hidden>
+                <span>邀请码</span>
+                <code id="stmp-invite-code"></code>
+              </div>
             </div>
-          </div>
-          <div class="stmp-row">
-            <button type="button" class="stmp-btn" id="stmp-sync-btn">返回联机聊天 / 重新同步</button>
+            <div class="stmp-room-progress">
+              <div class="stmp-row">
+                <span id="stmp-room-round"></span>
+                <span id="stmp-room-ready"></span>
+              </div>
+              <progress id="stmp-room-progress" aria-label="回合准备进度"></progress>
+            </div>
+            <div class="stmp-room-meta">
+              <span id="stmp-room-api"></span>
+              <span id="stmp-room-time" hidden></span>
+            </div>
+            <div class="stmp-error" id="stmp-room-error" role="status"></div>
+          </section>
+          <div class="stmp-row stmp-room-actions">
+            <button type="button" class="stmp-btn stmp-btn-primary" id="stmp-start" hidden>
+              <i class="fa-solid fa-play" aria-hidden="true"></i> 开始游戏
+            </button>
+            <button type="button" class="stmp-btn" id="stmp-sync-btn">
+              <i class="fa-solid fa-arrows-rotate" aria-hidden="true"></i> 返回聊天 / 同步
+            </button>
             <button type="button" class="stmp-btn stmp-btn-danger" id="stmp-leave-btn">退出房间</button>
           </div>
-          <label><input id="stmp-opt-in" type="checkbox"> 授权本地 API 为房间生成</label>
-          <label>分享头像 <input type="file" id="stmp-avatar" accept="image/png,image/jpeg,image/webp"></label>
-          <details id="stmp-story-panel">
-            <summary>剧情包</summary>
-            <div id="stmp-story-status" class="stmp-status-bar" role="status"></div>
-            <div id="stmp-story-diff" class="stmp-members"></div>
-            <div class="stmp-row">
-              <button type="button" class="stmp-btn" id="stmp-story-publish">发布当前剧情包</button>
-              <button type="button" class="stmp-btn" id="stmp-story-check">检查本地配置</button>
-              <button type="button" class="stmp-btn" id="stmp-story-import">确认导入</button>
+          <section class="stmp-section" aria-labelledby="stmp-players-title">
+            <h3 class="stmp-section-title" id="stmp-players-title">房间成员</h3>
+            <ul class="stmp-members stmp-players" id="stmp-members"></ul>
+          </section>
+          <div class="stmp-composer" id="stmp-composer" hidden>
+            <div class="stmp-composer-head">
+              <i class="stmp-composer-icon fa-solid fa-people-group" aria-hidden="true"></i>
+              <div class="stmp-composer-readout" id="stmp-composer-status" role="status">
+                <div class="stmp-composer-round">
+                  <strong id="stmp-composer-round"></strong>
+                  <span id="stmp-composer-count"></span>
+                </div>
+                <span class="stmp-composer-hint" id="stmp-composer-hint"></span>
+              </div>
+              <div class="stmp-composer-actions">
+                <button type="button" class="stmp-btn stmp-btn-sm" id="stmp-unready-btn">撤回</button>
+                <button type="button" class="stmp-btn stmp-btn-sm" id="stmp-pass-btn">跳过本轮</button>
+              </div>
+            </div>
+            <ul class="stmp-round-actions" id="stmp-round-actions" aria-label="本轮行动" aria-live="polite" hidden></ul>
+          </div>
+          <div class="stmp-card stmp-fields stmp-player-settings">
+            <label class="stmp-check"><input id="stmp-opt-in" type="checkbox"> 授权本地 API 为房间生成</label>
+            <label class="stmp-field">分享头像<input class="stmp-input" type="file" id="stmp-avatar" accept="image/png,image/jpeg,image/webp"></label>
+          </div>
+          <details class="stmp-fold" id="stmp-story-panel">
+            <summary><i class="fa-solid fa-book-open" aria-hidden="true"></i> 剧情包</summary>
+            <div class="stmp-fold-body stmp-section">
+              <div id="stmp-story-status" class="stmp-status-bar" role="status"></div>
+              <div id="stmp-story-diff" class="stmp-members"></div>
+              <div class="stmp-row">
+                <button type="button" class="stmp-btn" id="stmp-story-publish">发布当前剧情包</button>
+                <button type="button" class="stmp-btn" id="stmp-story-check">检查本地配置</button>
+                <button type="button" class="stmp-btn stmp-btn-primary" id="stmp-story-import">确认导入</button>
+              </div>
             </div>
           </details>
-          <details>
-            <summary>场外聊天</summary>
-            <div class="stmp-log" id="stmp-ooc-log"></div>
-            <label>场外消息<input class="stmp-input" id="stmp-ooc-input" maxlength="4000"></label>
-            <button type="button" class="stmp-btn" id="stmp-ooc-send">发送场外消息</button>
+          <details class="stmp-fold">
+            <summary><i class="fa-solid fa-comment-dots" aria-hidden="true"></i> 场外聊天</summary>
+            <div class="stmp-fold-body stmp-section">
+              <div class="stmp-log" id="stmp-ooc-log"></div>
+              <label class="stmp-field">场外消息<input class="stmp-input" id="stmp-ooc-input" maxlength="4000"></label>
+              <div class="stmp-row"><button type="button" class="stmp-btn" id="stmp-ooc-send">发送场外消息</button></div>
+            </div>
           </details>
-          <details>
-            <summary>场景历史</summary>
-            <label>场景<select class="stmp-input" id="stmp-view-scene"></select></label>
-            <button type="button" class="stmp-btn" id="stmp-scene-request">申请移动到所选场景</button>
-            <div class="stmp-log" id="stmp-scene-history"></div>
+          <details class="stmp-fold">
+            <summary><i class="fa-solid fa-map" aria-hidden="true"></i> 场景历史</summary>
+            <div class="stmp-fold-body stmp-section">
+              <label class="stmp-field">场景<select class="stmp-input" id="stmp-view-scene"></select></label>
+              <div class="stmp-row"><button type="button" class="stmp-btn" id="stmp-scene-request">申请移动到所选场景</button></div>
+              <div class="stmp-log" id="stmp-scene-history"></div>
+            </div>
           </details>
-          <details id="stmp-host-tools">
-            <summary>房主控制</summary>
-            <div class="stmp-section">
+          <details class="stmp-fold" id="stmp-host-tools">
+            <summary><i class="fa-solid fa-sliders" aria-hidden="true"></i> 房主控制</summary>
+            <div class="stmp-fold-body stmp-section">
+              <h3 class="stmp-section-title">回合操作</h3>
               <div class="stmp-row">
-                <button type="button" class="stmp-btn" id="stmp-start">开始游戏</button>
                 <button type="button" class="stmp-btn" id="stmp-pause">暂停</button>
                 <button type="button" class="stmp-btn" id="stmp-resume">继续</button>
                 <button type="button" class="stmp-btn" id="stmp-cancel">停止生成</button>
@@ -85,32 +167,40 @@ function mountPanel() {
                 <button type="button" class="stmp-btn" id="stmp-reopen">退回收集</button>
                 <button type="button" class="stmp-btn" id="stmp-force-lock">跳过未准备成员</button>
               </div>
+              <h3 class="stmp-section-title">房间管理</h3>
               <div class="stmp-row">
                 <button type="button" class="stmp-btn" id="stmp-lock">锁房</button>
                 <button type="button" class="stmp-btn" id="stmp-rotate">轮换邀请码</button>
                 <button type="button" class="stmp-btn" id="stmp-export">导出存档</button>
               </div>
-              <label>成员<select class="stmp-input" id="stmp-target-member"></select></label>
+              <h3 class="stmp-section-title">成员操作</h3>
+              <label class="stmp-field">成员<select class="stmp-input" id="stmp-target-member"></select></label>
               <div class="stmp-row">
                 <button type="button" class="stmp-btn" id="stmp-force-pass">跳过该成员</button>
                 <button type="button" class="stmp-btn" id="stmp-transfer">转移房主</button>
-                <button type="button" class="stmp-btn" id="stmp-kick">移出成员</button>
+                <button type="button" class="stmp-btn stmp-btn-danger" id="stmp-kick">移出成员</button>
               </div>
-              <label>API 模式<select class="stmp-input" id="stmp-api-mode">
-                <option value="host">房主</option><option value="assigned">指定玩家</option><option value="round_robin">轮换</option>
-              </select></label>
-              <label>回合模式<select class="stmp-input" id="stmp-turn-mode"><option value="all">全员</option><option value="ai_directed">AI 指定下一轮成员</option></select></label>
-              <label><input id="stmp-allow-split" type="checkbox"> 允许分头行动</label>
-              <label>变量同步<select class="stmp-input" id="stmp-mvu-mode">
-                <option value="none">关闭</option><option value="mvu">MVU</option><option value="mvu-zod">MVU-Zod</option>
-              </select></label>
-              <label>回合限时（秒，0 为不限时）<input class="stmp-input" id="stmp-timeout" type="number" min="0" max="3600"></label>
-              <label>房主断线宽限（秒）<input class="stmp-input" id="stmp-grace" type="number" min="10" max="1800"></label>
-              <button type="button" class="stmp-btn" id="stmp-config">保存回合与 API 设置</button>
-              <label>新场景名称<input class="stmp-input" id="stmp-scene-name" maxlength="80"></label>
-              <button type="button" class="stmp-btn" id="stmp-scene-create">创建场景</button>
-              <label>目标场景<select class="stmp-input" id="stmp-target-scene"></select></label>
-              <label>合并来源场景<select class="stmp-input" id="stmp-source-scene"></select></label>
+              <h3 class="stmp-section-title">API 与回合设置</h3>
+              <div class="stmp-fields">
+                <label class="stmp-field">API 模式<select class="stmp-input" id="stmp-api-mode">
+                  <option value="host">房主</option><option value="assigned">指定玩家</option><option value="round_robin">轮换</option>
+                </select></label>
+                <label class="stmp-field">回合模式<select class="stmp-input" id="stmp-turn-mode"><option value="all">全员</option><option value="ai_directed">AI 指定下一轮成员</option></select></label>
+                <label class="stmp-field">变量同步<select class="stmp-input" id="stmp-mvu-mode">
+                  <option value="none">关闭</option><option value="mvu">MVU</option><option value="mvu-zod">MVU-Zod</option>
+                </select></label>
+                <label class="stmp-field">回合限时 <small>秒，0 为不限时</small><input class="stmp-input" id="stmp-timeout" type="number" min="0" max="3600"></label>
+                <label class="stmp-field">房主断线宽限 <small>秒</small><input class="stmp-input" id="stmp-grace" type="number" min="10" max="1800"></label>
+                <label class="stmp-check"><input id="stmp-allow-split" type="checkbox"> 允许分头行动</label>
+              </div>
+              <div class="stmp-row"><button type="button" class="stmp-btn" id="stmp-config">保存回合与 API 设置</button></div>
+              <h3 class="stmp-section-title">场景管理</h3>
+              <label class="stmp-field">新场景名称<input class="stmp-input" id="stmp-scene-name" maxlength="80"></label>
+              <div class="stmp-row"><button type="button" class="stmp-btn" id="stmp-scene-create">创建场景</button></div>
+              <div class="stmp-fields">
+                <label class="stmp-field">目标场景<select class="stmp-input" id="stmp-target-scene"></select></label>
+                <label class="stmp-field">合并来源场景<select class="stmp-input" id="stmp-source-scene"></select></label>
+              </div>
               <div class="stmp-row">
                 <button type="button" class="stmp-btn" id="stmp-scene-move">移动所选成员</button>
                 <button type="button" class="stmp-btn" id="stmp-scene-approve">批准移动申请</button>
@@ -119,18 +209,40 @@ function mountPanel() {
               </div>
             </div>
           </details>
-          <details id="stmp-dm">
-            <summary>生成诊断</summary>
-            <pre class="stmp-log" id="stmp-dm-log"></pre>
+          <details class="stmp-fold" id="stmp-dm">
+            <summary><i class="fa-solid fa-terminal" aria-hidden="true"></i> 生成诊断</summary>
+            <div class="stmp-fold-body"><pre class="stmp-log" id="stmp-dm-log"></pre></div>
           </details>
         </div>
-        <div class="stmp-error" id="stmp-error" role="alert"></div>
-        <div class="stmp-row"><button type="button" class="stmp-btn stmp-btn-sm" id="stmp-probe-btn">运行环境探针</button></div>
-      </div>
-    </details>`;
-  (doc.querySelector('#extensions_settings2') || doc.body).appendChild(container);
+        <div class="stmp-footer">
+          <button type="button" class="stmp-btn stmp-btn-quiet" id="stmp-probe-btn">
+            <i class="fa-solid fa-stethoscope" aria-hidden="true"></i> 运行环境探针
+          </button>
+        </div>
+      </div>`;
+  doc.body.appendChild(container);
+
+  const { parent, trigger } = stmpClient.adapter.getRoomPanelMenu();
+  const entry = doc.createElement('a');
+  entry.id = 'stmp-open-panel';
+  entry.href = '#stmp-root';
+  entry.setAttribute('aria-haspopup', 'dialog');
+  entry.setAttribute('aria-controls', container.id);
+  entry.innerHTML = '<i class="fa-solid fa-people-group" aria-hidden="true"></i><span>多人联机</span>';
+  entry.className = trigger ? 'stmp-wand-entry' : 'menu_button';
+  parent.appendChild(entry);
+  entry.addEventListener('click', (event) => {
+    event.preventDefault();
+    container.showModal();
+  });
+  container.addEventListener('close', () => (trigger ?? entry).focus({ preventScroll: true }));
 
   const $ = (name) => doc.getElementById('stmp-' + name);
+  const setText = (id, value) => {
+    const element = $(id);
+    if (element.textContent !== value) element.textContent = value;
+  };
+  $('close-panel').addEventListener('click', () => container.close());
   const bind = (id, handler, event = 'click') => $(id).addEventListener(event, async () => {
     $('error').textContent = '';
     try { await handler(); } catch (error) { stmpClient.notify({ error: error.message }); }
@@ -145,15 +257,16 @@ function mountPanel() {
     const { roundId, revision } = stmpClient.snapshot.round;
     return { roundId, revision };
   };
-  const showRows = (parent, lines) => parent.replaceChildren(...lines.map((line) => {
-    const row = doc.createElement('div');
-    row.className = 'stmp-member';
-    row.textContent = line;
-    return row;
-  }));
+  const textElement = (tag, className, text = '') => {
+    const element = doc.createElement(tag);
+    element.className = className;
+    element.textContent = text;
+    return element;
+  };
+  const showRows = (parent, lines) => parent.replaceChildren(...lines.map((line) => textElement('div', 'stmp-member', line)));
   const avatars = new Map();
   let avatarRoom;
-  const attachAvatar = async (row, assetId) => {
+  const attachAvatar = async (avatar, assetId) => {
     if (!/^[a-f0-9]{64}$/.test(assetId)) return;
     const cache = avatars;
     const room = avatarRoom;
@@ -162,13 +275,20 @@ function mountPanel() {
         if (room === avatarRoom) return URL.createObjectURL(blob);
       }).catch(() => undefined));
     const url = await cache.get(assetId);
-    if (room !== avatarRoom || !url || !row?.isConnected) return;
+    if (room !== avatarRoom || !url || !avatar.isConnected) return;
     const image = doc.createElement('img');
-    image.className = 'stmp-avatar';
     image.alt = '';
     image.src = url;
-    row.prepend(image);
+    avatar.replaceChildren(image);
   };
+  const playerAvatar = (name, assetId) => {
+    const initial = [...name.trim()][0] ?? '·';
+    const avatar = textElement('div', 'stmp-avatar', initial);
+    avatar.setAttribute('aria-hidden', 'true');
+    void attachAvatar(avatar, assetId);
+    return avatar;
+  };
+  const playerTone = (id) => id.charCodeAt(id.length - 1) % 4;
   const labels = { LOBBY: '准备室', COLLECTING: '收集行动', GENERATING: '生成中', PAUSED: '已暂停', FAILED: '生成失败' };
   const actionLabels = { submitted: '已准备', passed: '已跳过', pending: '待提交' };
   const apiLabels = { host: '房主 API', assigned: '指定玩家 API', round_robin: '轮换 API' };
@@ -177,6 +297,7 @@ function mountPanel() {
   let composerForm;
   let composerStateKey;
   let composerError = '';
+  let visibleActions = '[]';
   let storyPreview;
   let storyBusy = false;
   let storyImporting = false;
@@ -191,9 +312,8 @@ function mountPanel() {
   };
   const renderComposer = () => {
     const snap = stmpClient.snapshot;
-    const active = Boolean(snap && stmpClient.adapter.isRoomChatCurrent());
     const bar = $('composer');
-    const form = active ? doc.getElementById('send_form') : null;
+    const form = snap && stmpClient.adapter.isRoomChatCurrent() ? doc.getElementById('send_form') : null;
     if (form !== composerForm) {
       composerForm?.classList.remove('stmp-composer-active');
       composerForm = form;
@@ -204,8 +324,8 @@ function mountPanel() {
         $('room-section').prepend(bar);
       }
     }
-    bar.hidden = !active;
-    if (!active) {
+    bar.hidden = !form;
+    if (!form) {
       composerError = '';
       composerStateKey = undefined;
       return;
@@ -219,11 +339,36 @@ function mountPanel() {
     const counts = round.eligibleMemberIds.filter((id) => ['submitted', 'passed'].includes(round.actions[id]?.status)).length;
     const status = composerError || (submitting ? '正在提交…' : issue) ||
       (mine === 'submitted' ? '行动已提交，再次发送可更新' : mine === 'passed' ? '已跳过，再次发送可提交行动' : '在下方输入行动，点发送提交');
-    const message = `第 ${round.roundId} 轮 · ${counts}/${round.eligibleMemberIds.length} 已准备 · ${status}`;
-    if ($('composer-status').textContent !== message) $('composer-status').textContent = message;
+    setText('composer-round', `第 ${round.roundId} 轮`);
+    setText('composer-count', `${counts}/${round.eligibleMemberIds.length} 已准备`);
+    setText('composer-hint', status);
     bar.classList.toggle('stmp-composer-error', Boolean(composerError));
     $('pass-btn').disabled = Boolean(issue) || submitting || mine === 'passed';
     $('unready-btn').disabled = Boolean(issue) || submitting || !['submitted', 'passed'].includes(mine);
+  };
+  const renderRoundActions = (snap) => {
+    const entries = composerForm ? snap.members.flatMap(({ memberId, displayName, persona }) => {
+      const action = snap.round.actions[memberId];
+      if (!['submitted', 'passed'].includes(action?.status)) return [];
+      return [{ memberId, displayName, avatarAssetId: persona.avatarAssetId, status: action.status,
+        text: action.status === 'passed' ? '本轮跳过' : action.content }];
+    }) : [];
+    const serialized = JSON.stringify(entries);
+    if (serialized === visibleActions) return;
+    visibleActions = serialized;
+    const list = $('round-actions');
+    list.hidden = entries.length === 0;
+    list.replaceChildren(...entries.map(({ memberId, displayName, avatarAssetId, status, text }) => {
+      const row = textElement('li', 'stmp-action');
+      row.dataset.tone = playerTone(memberId);
+      row.dataset.action = status;
+      row.append(
+        playerAvatar(displayName, avatarAssetId),
+        textElement('strong', 'stmp-action-author', displayName),
+        textElement('span', 'stmp-action-text', text),
+      );
+      return row;
+    }));
   };
   const renderStory = (snap, member, host, ready) => {
     const bundleHash = snap.config.storyBundleHash;
@@ -257,19 +402,58 @@ function mountPanel() {
     const executor = snap.members.find((member) => member.memberId === executorId);
     const deadline = snap.hostGraceDeadlineAt ?? round.deadlineAt;
     const seconds = deadline ? Math.max(0, Math.ceil((deadline - Date.now()) / 1000)) : null;
-    const connection = !stmpClient.connected ? '连接中断，正在重连' : stmpClient.syncing ? '正在同步' : '已连接';
-    $('status-bar').textContent = [
-      snap.name, connection, labels[round.state] ?? round.state,
-      '回合 ' + round.roundId + ' · 准备 ' + ready + '/' + round.eligibleMemberIds.length,
-      snap.inviteCode ? '邀请码 ' + snap.inviteCode : '',
-      snap.locked ? '已锁房' : '',
-      seconds === null ? '' : (snap.hostGraceDeadlineAt ? '房主重连 ' : '剩余 ') + seconds + ' 秒',
-      apiLabels[snap.config.apiMode] + (executor ? ' · ' + [executor.displayName, executor.api.providerLabel, executor.api.modelLabel].filter(Boolean).join(' / ') : ''),
-      round.lastError,
-    ].filter(Boolean).join(' ｜ ');
+    const connection = !stmpClient.connected ? '重连中' : stmpClient.syncing ? '正在同步' : '已连接';
+    const total = round.eligibleMemberIds.length;
+    $('connection').dataset.online = String(connection === '已连接');
+    $('phase').dataset.phase = round.state;
+    $('locked').hidden = !snap.locked;
+    $('invite').hidden = !snap.inviteCode;
+    $('room-progress').max = Math.max(1, total);
+    $('room-progress').value = ready;
+    $('room-time').hidden = seconds === null;
+    const api = [apiLabels[snap.config.apiMode], executor?.displayName, executor?.api.providerLabel, executor?.api.modelLabel];
+    setText('room-title', snap.name);
+    setText('connection', connection);
+    setText('phase', labels[round.state] ?? round.state);
+    setText('invite-code', snap.inviteCode ?? '');
+    setText('room-round', `第 ${round.roundId} 轮`);
+    setText('room-ready', `${ready}/${total} 已准备`);
+    setText('room-time', seconds === null ? '' : `${snap.hostGraceDeadlineAt ? '房主重连' : '剩余'} ${seconds} 秒`);
+    setText('room-api', api.filter(Boolean).join(' · '));
+    setText('room-error', round.lastError ?? '');
+  };
+  const renderPlayers = (snap) => {
+    const sceneName = (id) => snap.scenes.find((scene) => scene.sceneId === id)?.name ?? id;
+    $('members').replaceChildren(...snap.members.map((member) => {
+      const { memberId, displayName, persona, role, connected, sceneId } = member;
+      const action = snap.round.actions[memberId];
+      const move = snap.sceneMoveRequests?.[memberId];
+      const row = textElement('li', 'stmp-player');
+      row.dataset.tone = playerTone(memberId);
+      const name = textElement('div', 'stmp-player-name');
+      name.append(textElement('strong', 'stmp-player-label', displayName));
+      if (role === 'host') name.append(textElement('span', 'stmp-tag stmp-role', '房主'));
+      if (memberId === stmpClient.memberId) name.append(textElement('span', 'stmp-tag', '你'));
+      const context = [persona.name !== displayName ? persona.name : '', sceneName(sceneId), move && '申请前往 ' + sceneName(move)];
+      const bio = textElement('div', 'stmp-player-bio');
+      bio.append(name, textElement('span', 'stmp-player-context', context.filter(Boolean).join(' · ')));
+      if (persona.description) bio.append(textElement('div', 'stmp-player-detail', persona.description));
+      const states = textElement('div', 'stmp-badges stmp-player-states');
+      const signal = textElement('span', 'stmp-tag stmp-connection', connected ? '在线' : '离线');
+      signal.dataset.online = String(connected);
+      const readiness = textElement('span', 'stmp-tag stmp-readiness', actionLabels[action?.status] ?? '等待下一轮');
+      readiness.dataset.action = action?.status ?? 'idle';
+      states.append(signal, readiness);
+      row.append(playerAvatar(displayName, persona.avatarAssetId), bio, states);
+      if (action?.status === 'submitted') row.append(textElement('div', 'stmp-player-action', action.content));
+      return row;
+    }));
   };
   const render = (extra = {}) => {
-    if (extra.error) $('error').textContent = extra.error;
+    if (extra.error) {
+      $('error').textContent = extra.error;
+      if (!container.open) globalThis.toastr?.warning(extra.error, undefined, { escapeHtml: true });
+    }
     if (extra.archive) {
       const url = URL.createObjectURL(new Blob([JSON.stringify(extra.archive, null, 2)], { type: 'application/json' }));
       const link = doc.createElement('a');
@@ -287,6 +471,7 @@ function mountPanel() {
     $('connect-section').classList.toggle('stmp-hidden', Boolean(snap));
     $('room-section').classList.toggle('stmp-hidden', !snap);
     renderComposer();
+    renderRoundActions(snap);
     if (!snap) {
       storyPreview = undefined;
       $('story-panel').dataset.bundle = '';
@@ -303,18 +488,11 @@ function mountPanel() {
     $('host-tools').hidden = !host;
     for (const button of $('host-tools').querySelectorAll('button')) button.disabled = !ready;
     const storyReady = renderStory(snap, member, host, ready);
+    $('start').hidden = !host || round.state !== 'LOBBY';
     const enabled = { start: round.state === 'LOBBY' && storyReady, pause: ['COLLECTING', 'GENERATING'].includes(round.state), resume: round.state === 'PAUSED', cancel: round.state === 'GENERATING', retry: round.state === 'FAILED', reopen: ['FAILED', 'PAUSED', 'GENERATING'].includes(round.state), 'force-lock': round.state === 'COLLECTING', 'force-pass': round.state === 'COLLECTING' };
     for (const [id, allowed] of Object.entries(enabled)) $(id).disabled = !ready || !allowed;
     $('lock').textContent = snap.locked ? '解锁房间' : '锁房';
-    const sceneName = (id) => snap.scenes.find((scene) => scene.sceneId === id)?.name ?? id;
-    showRows($('members'), snap.members.map((item) => {
-      const action = round.actions[item.memberId];
-      return [item.displayName, item.role === 'host' ? '房主' : '', item.persona.name, item.persona.description, sceneName(item.sceneId),
-        item.connected ? '在线' : '离线', actionLabels[action?.status] ?? '等待下一轮', action?.status === 'submitted' ? action.content : '',
-        snap.sceneMoveRequests?.[item.memberId] ? '申请前往 ' + sceneName(snap.sceneMoveRequests[item.memberId]) : '',
-      ].filter(Boolean).join(' · ');
-    }));
-    snap.members.forEach((item, index) => void attachAvatar($('members').children[index], item.persona.avatarAssetId));
+    renderPlayers(snap);
     showRows($('ooc-log'), snap.oocMessages.map((message) => message.authorLabel + ' · ' + message.content));
     const scenes = snap.scenes.map((scene) => [scene.sceneId, scene.name]);
     const historic = new Set(snap.messages.flatMap((message) => Object.keys(message.extra?.sceneOutputs ?? {})));

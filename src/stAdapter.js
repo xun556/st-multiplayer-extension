@@ -37,6 +37,16 @@ export class STAdapter {
     return null;
   }
 
+  getRoomPanelMenu() {
+    // ST 1.19.1 wand menu. Fall back to extension settings on builds without it.
+    const doc = this.root.document;
+    const menu = doc?.getElementById('extensionsMenu');
+    const trigger = doc?.getElementById('extensionsMenuButton');
+    return menu && trigger
+      ? { parent: menu, trigger }
+      : { parent: doc?.getElementById('extensions_settings2') ?? doc?.body };
+  }
+
   detectCapabilities() {
     const ctx = this.getContext();
     const th = this.root.TavernHelper;
@@ -364,7 +374,7 @@ export class STAdapter {
       const original = command.callback;
       const guard = function (...args) {
         if (!adapter.isRoomChatCurrent()) return original.apply(this, args);
-        adapter.root.toastr?.warning('联机聊天由房间维护，请从联机面板提交行动');
+        adapter.root.toastr?.warning('联机聊天由房间维护，请用原生输入框提交行动');
         return '';
       };
       this.slashGuards.set(command, { original, guard });
