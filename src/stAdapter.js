@@ -2,6 +2,23 @@
  * 原生 SillyTavern 上下文适配器与回声抑制层
  * 优先调用 SillyTavern.getContext() 公开接口，未加入房间时完全不干预 ST 原生行为。
  */
+const storyParts = { card: '角色卡', lore: '世界书', regex: '生成正则', preset: '生成预设' };
+const cardFields = ['name', 'description', 'personality', 'scenario', 'first_mes', 'mes_example', 'system_prompt', 'post_history_instructions'];
+const regexFields = ['findRegex', 'replaceString', 'trimStrings', 'placement', 'runOnEdit', 'substituteRegex', 'minDepth', 'maxDepth', 'promptOnly'];
+const presetFields = ['prompts', 'prompt_order', 'names_behavior', 'squash_system_messages', 'continue_prefill', 'send_if_empty',
+  'temp_openai', 'top_p_openai', 'freq_pen_openai', 'pres_pen_openai', 'openai_max_tokens', 'openai_max_context'];
+const nativePresetKeys = { temp_openai: 'temperature', top_p_openai: 'top_p',
+  freq_pen_openai: 'frequency_penalty', pres_pen_openai: 'presence_penalty' };
+
+const pickFields = (source, keys) => Object.fromEntries(keys.map((key) => [key, source?.[key]]));
+const enabledRegex = (scripts) => scripts.filter((script) => !script.disabled && !script.markdownOnly);
+const regexContext = (scripts) => enabledRegex(scripts).map((script) => pickFields(script, regexFields));
+
+function readStoryCard(character) {
+  const fields = character.data ?? character;
+  return { fields: pickFields(fields, cardFields), depthPrompt: fields.extensions?.depth_prompt };
+}
+
 export class STAdapter {
   constructor(root = globalThis) {
     this.root = root;
@@ -60,6 +77,10 @@ export class STAdapter {
   }
 
   async readStoryContext() {
+    return (await this.readStoryDetails()).storyConfig;
+  }
+
+  async readStoryDetails({ allowMissingBooks = false } = {}) {
     const ctx = this.assertChatAvailable();
     // Internal read-only imports for ST 1.19.1. Refuse assignment when the interfaces are absent.
     const [{ getWorldInfoSettings, getSortedEntries }, { getRegexScripts }] = await Promise.all([
@@ -70,31 +91,208 @@ export class STAdapter {
     const fields = character.data ?? character;
     const { world_info: worldInfo, ...worldSettings } = getWorldInfoSettings();
     const characterBooks = worldInfo.charLore?.find((item) => item.name === character.avatar?.replace(/\.png$/i, ''))?.extraBooks ?? [];
-    const books = new Set([fields.extensions?.world, ...characterBooks, ...(worldInfo.globalSelect ?? []), ctx.chatMetadata?.world_info,
+    const boundBook = fields.extensions?.world;
+    const bookNames = new Set([boundBook, ...characterBooks, ...(worldInfo.globalSelect ?? []), ctx.chatMetadata?.world_info,
       ctx.powerUserSettings?.persona_description_lorebook].filter(Boolean));
-    for (const book of books) {
-      if (!(await ctx.loadWorldInfo(book))) throw new Error(`叙事配置缺少世界书：${book}`);
+    const books = new Map();
+    for (const name of bookNames) {
+      const book = await ctx.loadWorldInfo(name);
+      if (!book && !allowMissingBooks) throw new Error(`叙事配置缺少世界书：${name}`);
+      books.set(name, book);
     }
-    const settings = ctx.chatCompletionSettings;
-    const previewFields = (source, keys) => Object.fromEntries(keys.map((key) => [key, source?.[key]]));
-    const relevantRegex = getRegexScripts({ allowedOnly: true }).filter((script) => !script.disabled && !script.markdownOnly)
-      .map((script) => previewFields(script, ['findRegex', 'replaceString', 'trimStrings', 'placement', 'runOnEdit', 'substituteRegex', 'minDepth', 'maxDepth', 'promptOnly']));
+    const regex = enabledRegex(getRegexScripts({ allowedOnly: true }));
+    const card = readStoryCard(character);
     const characterName = (fields.name ?? ctx.name2).slice(0, 120);
-    const card = {
-      fields: previewFields(fields, ['name', 'description', 'personality', 'scenario', 'first_mes', 'mes_example', 'system_prompt', 'post_history_instructions']),
-      depthPrompt: fields.extensions?.depth_prompt,
-    };
-    const preset = ctx.mainApi === 'openai'
-      ? previewFields(settings, ['prompts', 'prompt_order', 'names_behavior', 'squash_system_messages', 'continue_prefill', 'send_if_empty',
-        'temp_openai', 'top_p_openai', 'freq_pen_openai', 'pres_pen_openai', 'openai_max_tokens', 'openai_max_context'])
-      : previewFields(ctx.powerUserSettings, ['context', 'instruct', 'sysprompt']);
+    const preset = ctx.mainApi === 'openai' ? pickFields(ctx.chatCompletionSettings, presetFields)
+      : pickFields(ctx.powerUserSettings, ['context', 'instruct', 'sysprompt']);
     const contextHashes = {
       card: await this.hash(card),
       lore: await this.hash({ settings: worldSettings, entries: await getSortedEntries() }),
-      regex: await this.hash(relevantRegex),
+      regex: await this.hash(regexContext(regex)),
       preset: await this.hash({ format: ctx.mainApi, preset }),
     };
-    return { characterName, contextHashes, contextHash: await this.hash(contextHashes) };
+    const storyConfig = { characterName, contextHashes, contextHash: await this.hash(contextHashes) };
+    return { storyConfig, card, boundBook, books, regex, preset };
+  }
+
+  async buildStoryBundle(mvuMode) {
+    if (this.assertChatAvailable().mainApi !== 'openai') throw new Error('剧情包目前支持聊天补全预设，请先在 ST 选择聊天补全');
+    const { storyConfig, card, boundBook, books, regex, preset } = await this.readStoryDetails();
+    if ([...books.keys()].some((name) => name !== boundBook)) {
+      throw new Error('首版剧情包支持单本角色绑定世界书。请把要共享的条目整理到角色绑定世界书后再发布');
+    }
+    return structuredClone({
+      formatVersion: 1,
+      storyConfig: { ...storyConfig, mvuMode },
+      card: { ...card.fields, depthPrompt: card.depthPrompt },
+      book: boundBook ? { name: boundBook, entries: books.get(boundBook).entries } : null,
+      regex: regex.map((script) => ({ scriptName: script.scriptName || '生成正则', ...pickFields(script, regexFields) })),
+      preset,
+    });
+  }
+
+  async inspectStoryBundle(bundle) {
+    const ctx = this.assertChatAvailable();
+    const local = await this.readStoryDetails({ allowMissingBooks: true });
+    const missingBook = bundle.book && !ctx.getWorldInfoNames?.().includes(bundle.book.name);
+    const missingCard = !ctx.characters.some((character) => (character.data?.name ?? character.name) === bundle.card.name);
+    const descriptions = {
+      card: bundle.card.name,
+      lore: bundle.book ? bundle.book.name + ' · ' + Object.keys(bundle.book.entries).length + ' 条' : '无绑定世界书',
+      regex: bundle.regex.length ? bundle.regex.map((script) => script.scriptName).join('、') : '无生成正则',
+      preset: '聊天补全',
+    };
+    const mismatched = Object.keys(storyParts).filter((key) => local.storyConfig.contextHashes[key] !== bundle.storyConfig.contextHashes[key]);
+    const rows = Object.entries(storyParts).map(([key, label]) => {
+      const missing = key === 'card' ? missingCard : key === 'lore' && missingBook;
+      const status = mismatched.includes(key) ? (missing ? '本地未找到' : '与当前配置不同') : '一致';
+      return `${label} · ${descriptions[key]} ｜ ${status}`;
+    });
+    return { matched: mismatched.length === 0 && local.storyConfig.contextHash === bundle.storyConfig.contextHash, mismatched, rows };
+  }
+
+  async installStoryBook(ctx, book, hash) {
+    if (!book) return undefined;
+    const original = ctx.getWorldInfoNames().includes(book.name) && await ctx.loadWorldInfo(book.name);
+    if (original && await this.hash(original.entries) === await this.hash(book.entries)) return book.name;
+
+    const name = 'STMP ' + hash.slice(0, 20);
+    // ST 1.19.1 uses the effective world name in its entry digest. Keep it when storing a local copy.
+    const entries = Object.fromEntries(Object.entries(book.entries).map(([id, entry]) => [
+      id, { ...entry, world: Object.hasOwn(entry, 'world') ? entry.world : book.name },
+    ]));
+    if (ctx.getWorldInfoNames().includes(name)) {
+      const installed = await ctx.loadWorldInfo(name);
+      if (installed && await this.hash(installed.entries) === await this.hash(entries)) return name;
+      throw new Error('本地同名剧情包世界书已被修改，请在 ST 中为它改名后重试');
+    }
+    await ctx.saveWorldInfo(name, { entries }, true);
+    await ctx.updateWorldInfoList();
+    if (!ctx.getWorldInfoNames().includes(name)) throw new Error('SillyTavern 未能保存剧情包世界书');
+    return name;
+  }
+
+  async installStoryCard(ctx, card, world, scripts, hash) {
+    const { depthPrompt, ...fields } = card;
+    const marker = await this.hash({ hash, world, regex: regexContext(scripts) });
+    const index = ctx.characters.findIndex((character) => {
+      const extensions = character.data?.extensions;
+      return extensions?.stmp_story_bundle === marker && extensions.world === world;
+    });
+    if (index >= 0) {
+      const existing = ctx.characters[index];
+      if (await this.hash(readStoryCard(existing)) === await this.hash({ fields: pickFields(fields, cardFields), depthPrompt }) &&
+          await this.hash(regexContext(existing.data.extensions.regex_scripts ?? [])) === await this.hash(regexContext(scripts))) return index;
+    }
+
+    // Native ST 1.19.1 JSON import generates a new character file. Only the projected story fields are included.
+    const extensions = { world, depth_prompt: depthPrompt, regex_scripts: scripts, stmp_story_bundle: marker };
+    const data = new FormData();
+    data.append('avatar', new File([JSON.stringify({
+      spec: 'chara_card_v2', spec_version: '2.0',
+      data: { creator: '', creator_notes: '', character_version: '', alternate_greetings: [], tags: [], ...fields, extensions },
+    })], 'stmp-story.json', { type: 'application/json' }));
+    data.append('file_type', 'json');
+    const response = await this.root.fetch('/api/characters/import', {
+      method: 'POST', body: data, headers: ctx.getRequestHeaders({ omitContentType: true }),
+    });
+    if (!response.ok) throw new Error('SillyTavern 无法导入剧情包角色卡');
+    const { file_name: fileName } = await response.json();
+    if (typeof fileName !== 'string' || !fileName) throw new Error('SillyTavern 拒绝了剧情包角色卡');
+    const avatar = fileName.endsWith('.png') ? fileName : fileName + '.png';
+    await ctx.getCharacters();
+    const characterId = this.getContext().characters.findIndex((character) => character.avatar === avatar);
+    if (characterId < 0) throw new Error('SillyTavern 未返回已导入的角色卡');
+    return characterId;
+  }
+
+  async applyStoryPreset(ctx, apply) {
+    const settings = ctx.chatCompletionSettings;
+    const binding = settings.bind_preset_to_connection;
+    // ST 1.19.1 can reconnect the selected provider when applying a preset, even with only prompt settings.
+    settings.bind_preset_to_connection = false;
+    try {
+      await apply();
+    } finally {
+      settings.bind_preset_to_connection = binding;
+      ctx.saveSettingsDebounced?.();
+    }
+  }
+
+  async installStoryBundle(bundle, hash, roomId, assertCurrent) {
+    const ctx = this.assertChatAvailable();
+    const manager = ctx.getPresetManager?.('openai');
+    if (ctx.mainApi !== 'openai' || !manager) throw new Error('请在 ST 启用聊天补全后导入剧情包');
+    const previousRoomChat = this.roomChat;
+    const originalPreset = manager.getSelectedPresetName();
+    const oldAvatar = ctx.characters[ctx.characterId].avatar;
+    const [regex, { getPresetApplicationPromise }] = await Promise.all([
+      import('/scripts/extensions/regex/engine.js'), import('/scripts/openai.js'),
+    ]);
+    const globalScripts = regexContext(regex.getScriptsByType(regex.SCRIPT_TYPES.GLOBAL, { allowedOnly: true }));
+    if (await this.hash(globalScripts) !== await this.hash(regexContext(bundle.regex).slice(0, globalScripts.length))) {
+      throw new Error('本地启用的全局生成正则与剧情包顺序不同。请在 ST 调整全局正则后重试');
+    }
+    const scripts = bundle.regex.slice(globalScripts.length).map((script) => ({
+      ...script, id: this.root.crypto.randomUUID(), disabled: false, markdownOnly: false,
+    }));
+    const presetName = 'STMP ' + hash.slice(0, 20);
+    const preset = Object.fromEntries(Object.entries(pickFields(bundle.preset, presetFields))
+      .filter(([, value]) => value !== undefined).map(([key, value]) => [nativePresetKeys[key] ?? key, value]));
+    const storedPreset = manager.findPreset(presetName);
+    if (storedPreset != null && await this.hash(manager.getCompletionPresetByName(presetName)) !== await this.hash(preset)) {
+      throw new Error('本地同名剧情包预设已被修改，请在 ST 中为它改名后重试');
+    }
+
+    assertCurrent();
+    const world = await this.installStoryBook(ctx, bundle.book, hash);
+    const characterId = await this.installStoryCard(ctx, bundle.card, world, scripts, hash);
+    assertCurrent();
+    try {
+      // The import confirmation covers this card's scoped regex. Apply the allowance before ST opens its chat.
+      if (scripts.length) regex.allowScopedScripts(this.getContext().characters[characterId]);
+      await ctx.selectCharacterById(characterId, { switchMenu: false });
+      assertCurrent();
+      const selected = this.assertChatAvailable();
+      if (String(selected.characterId) !== String(characterId)) throw new Error('SillyTavern 还在保存聊天，请稍后重试');
+      this.roomChat = null;
+      await this.openRoomChat(roomId);
+      assertCurrent();
+      await this.applyStoryPreset(ctx, async () => {
+        if (storedPreset == null) {
+          await manager.savePreset(presetName, preset);
+          await getPresetApplicationPromise();
+        } else {
+          await manager.selectPreset(storedPreset);
+        }
+      });
+      const result = await this.inspectStoryBundle(bundle);
+      if (!result.matched) {
+        throw new Error('导入后配置仍有差异：' + result.mismatched.map((key) => storyParts[key]).join('、') +
+          '。请检查本地世界书设置和预设，再重新校验');
+      }
+      assertCurrent();
+      this.storyPreset ??= { original: originalPreset, active: presetName };
+      this.storyPreset.active = presetName;
+      return result;
+    } catch (error) {
+      try {
+        const originalValue = manager.findPreset(originalPreset);
+        if (manager.getSelectedPresetName() === presetName && originalValue != null) {
+          await this.applyStoryPreset(ctx, () => manager.selectPreset(originalValue));
+        }
+        if (previousRoomChat && this.roomChat?.name === previousRoomChat.name && !this.isRoomChatCurrentFor(previousRoomChat)) {
+          await this.getContext().saveChat?.();
+          const oldCharacterId = this.getContext().characters.findIndex((character) => character.avatar === oldAvatar);
+          await ctx.selectCharacterById(oldCharacterId, { switchMenu: false });
+          this.roomChat = previousRoomChat;
+          await this.openRoomChat(roomId);
+        }
+      } catch (restoreError) {
+        throw new Error(error.message + '；恢复联机聊天失败：' + restoreError.message, { cause: error });
+      }
+      throw error;
+    }
   }
 
   assertChatAvailable() {
@@ -106,9 +304,12 @@ export class STAdapter {
   }
 
   isRoomChatCurrent() {
+    return this.isRoomChatCurrentFor(this.roomChat);
+  }
+
+  isRoomChatCurrentFor(chat) {
     const ctx = this.getContext();
-    return Boolean(this.roomChat && ctx?.chatId === this.roomChat.name && !ctx.groupId &&
-      ctx.characters?.[ctx.characterId]?.avatar === this.roomChat.avatar);
+    return Boolean(chat && ctx?.chatId === chat.name && !ctx.groupId && ctx.characters?.[ctx.characterId]?.avatar === chat.avatar);
   }
 
   async openRoomChat(roomId) {
@@ -135,7 +336,22 @@ export class STAdapter {
       if (command.callback === guard) command.callback = original;
     }
     this.slashGuards.clear();
-    if (current && previous) await this.getContext().openCharacterChat(previous.name);
+    const ctx = this.getContext();
+    const preset = this.storyPreset;
+    this.storyPreset = null;
+    if (current && previous) {
+      if (ctx.characters?.[ctx.characterId]?.avatar !== previous.avatar) {
+        const id = ctx.characters.findIndex((character) => character.avatar === previous.avatar);
+        if (id < 0) throw new Error('找不到进入房间前打开的叙事角色');
+        await ctx.selectCharacterById(id, { switchMenu: false });
+      }
+      await this.getContext().openCharacterChat(previous.name);
+    }
+    const manager = ctx?.getPresetManager?.('openai');
+    if (preset?.original && manager?.getSelectedPresetName() === preset.active) {
+      const value = manager.findPreset(preset.original);
+      if (value != null) await this.applyStoryPreset(ctx, () => manager.selectPreset(value));
+    }
   }
 
   guardSlashCommands() {
@@ -303,9 +519,8 @@ export class STAdapter {
     if (this.authorizedGenerationId) throw new Error('本地已有生成任务');
     const localStory = await this.readStoryContext();
     if (!config?.storyConfig?.contextHash || localStory.contextHash !== config.storyConfig.contextHash) {
-      const labels = { card: '角色卡', lore: '世界书', regex: '生成正则', preset: '生成预设' };
-      const differing = Object.keys(labels).filter((key) => config?.storyConfig?.contextHashes?.[key] !== localStory.contextHashes[key]);
-      throw new Error('本地剧情配置与房主公布的版本不一致' + (differing.length ? `（${differing.map((key) => labels[key]).join('、')}）` : ''));
+      const differing = Object.keys(storyParts).filter((key) => config?.storyConfig?.contextHashes?.[key] !== localStory.contextHashes[key]);
+      throw new Error('本地剧情配置与房主公布的版本不一致' + (differing.length ? `（${differing.map((key) => storyParts[key]).join('、')}）` : ''));
     }
     const variableMode = latestVariables?.mvuMode ?? config.storyConfig.mvuMode ?? 'none';
     const mvu = variableMode === 'none' ? undefined : this.root.Mvu;

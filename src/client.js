@@ -104,7 +104,9 @@ export class StmpClient {
   persistSession() {
     try {
       if (this.sessionToken) {
-        this.root.sessionStorage?.setItem(STORAGE_KEY, JSON.stringify({ url: this.url, token: this.sessionToken, previousChat: this.adapter.previousChat }));
+        this.root.sessionStorage?.setItem(STORAGE_KEY, JSON.stringify({
+          url: this.url, token: this.sessionToken, previousChat: this.adapter.previousChat, storyPreset: this.adapter.storyPreset,
+        }));
       } else {
         this.root.sessionStorage?.removeItem(STORAGE_KEY);
       }
@@ -112,12 +114,14 @@ export class StmpClient {
   }
 
   async restore() {
+    if (this.ws || this.sessionToken) return;
     let saved;
     try { saved = JSON.parse(this.root.sessionStorage?.getItem(STORAGE_KEY) ?? 'null'); } catch { return; }
     if (!saved?.url || !saved.token) return;
     this.sessionToken = saved.token;
     this.url = saved.url;
     this.adapter.previousChat = saved.previousChat ?? null;
+    this.adapter.storyPreset = saved.storyPreset ?? null;
     await this.reconnect();
   }
 
@@ -174,8 +178,52 @@ export class StmpClient {
       cache: 'no-store',
       credentials: 'omit',
     });
-    if (!response.ok) throw new Error(`房间文件请求失败（${response.status}）`);
+    if (!response.ok) {
+      const error = await response.json().catch(() => ({}));
+      throw new Error(error?.message ?? `房间文件请求失败（${response.status}）`);
+    }
     return response;
+  }
+
+  async publishStoryBundle(bundle) {
+    const body = JSON.stringify(bundle);
+    if (new Blob([body]).size > 4 * 1024 * 1024) throw new Error('剧情包大小上限为 4 MiB');
+    const response = await this.roomFile('story', '', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body,
+    });
+    return response.json();
+  }
+
+  storyBundleGuard() {
+    const { roomId, sessionVersion } = this;
+    const hash = this.snapshot?.config.storyBundleHash;
+    const assertCurrent = () => {
+      if (!this.connected || this.syncing || this.roomId !== roomId || this.sessionVersion !== sessionVersion ||
+          !hash || this.snapshot?.config.storyBundleHash !== hash) {
+        throw new Error('房间连接或剧情包已变化，请重新检查');
+      }
+    };
+    assertCurrent();
+    return { roomId, hash, assertCurrent };
+  }
+
+  async readStoryBundle() {
+    const guard = this.storyBundleGuard();
+    const response = await this.roomFile('story');
+    const bundle = await response.json();
+    guard.assertCurrent();
+    if (bundle.formatVersion !== 1 || await this.adapter.hash(bundle) !== guard.hash) {
+      throw new Error('剧情包版本或内容校验失败');
+    }
+    return { ...guard, bundle };
+  }
+
+  acknowledgeStoryBundle(hash, matched) {
+    const member = this.snapshot.members.find(({ memberId }) => memberId === this.memberId);
+    if (!matched && member?.storyBundleHash !== hash) return;
+    const patch = { storyBundleHash: matched ? hash : null };
+    if (matched && member?.api.optIn) patch.api = { ...member.api, contextHash: this.snapshot.config.storyConfig.contextHash };
+    this.send('member.update', patch);
   }
 
   async importArchive(payload) {

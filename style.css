@@ -69,12 +69,6 @@
   cursor: pointer;
 }
 
-.stmp-btn-primary {
-  background: #2563eb;
-  border-color: #3b82f6;
-  color: #fff;
-}
-
 .stmp-btn-danger {
   background: #b91c1c;
   border-color: #ef4444;
@@ -136,6 +130,41 @@
 .stmp-btn:disabled {
   opacity: 0.55;
   cursor: default;
+}
+
+/* ST 1.19.1 hides native send offline. The room supplies the send path while this chat is active. */
+#send_form.stmp-composer-active #send_but.displayNone {
+  display: flex !important;
+}
+
+#send_form.stmp-composer-active.no-connection #send_textarea::placeholder {
+  color: transparent;
+}
+
+.stmp-composer:not([hidden]) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  box-sizing: border-box;
+  padding: 4px 8px;
+  border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.16));
+  border-radius: 6px;
+  background: var(--SmartThemeBlurTintColor, rgba(20, 22, 28, 0.72));
+  color: var(--SmartThemeBodyColor, #e5e7eb);
+  font-size: 12px;
+  white-space: normal;
+}
+
+.stmp-composer-actions {
+  display: flex;
+  gap: 4px;
+  margin-inline-start: auto;
+}
+
+.stmp-composer-error .stmp-composer-status {
+  color: var(--SmartThemeQuoteColor, #fca5a5);
 }
 
 @media (max-width: 600px) {

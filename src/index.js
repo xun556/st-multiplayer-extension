@@ -38,15 +38,29 @@ function mountPanel() {
         <div class="stmp-section stmp-hidden" id="stmp-room-section">
           <div class="stmp-status-bar" id="stmp-status-bar" role="status"></div>
           <div class="stmp-members" id="stmp-members"></div>
+          <div class="stmp-composer" id="stmp-composer" hidden>
+            <span class="stmp-composer-status" id="stmp-composer-status" role="status"></span>
+            <div class="stmp-composer-actions">
+              <button type="button" class="stmp-btn stmp-btn-sm" id="stmp-unready-btn">撤回</button>
+              <button type="button" class="stmp-btn stmp-btn-sm" id="stmp-pass-btn">跳过本轮</button>
+            </div>
+          </div>
           <div class="stmp-row">
-            <button type="button" class="stmp-btn stmp-btn-primary" id="stmp-submit-btn">提交原生输入框的草稿</button>
-            <button type="button" class="stmp-btn" id="stmp-pass-btn">跳过本轮</button>
-            <button type="button" class="stmp-btn" id="stmp-unready-btn">撤回准备</button>
             <button type="button" class="stmp-btn" id="stmp-sync-btn">返回联机聊天 / 重新同步</button>
             <button type="button" class="stmp-btn stmp-btn-danger" id="stmp-leave-btn">退出房间</button>
           </div>
           <label><input id="stmp-opt-in" type="checkbox"> 授权本地 API 为房间生成</label>
           <label>分享头像 <input type="file" id="stmp-avatar" accept="image/png,image/jpeg,image/webp"></label>
+          <details id="stmp-story-panel">
+            <summary>剧情包</summary>
+            <div id="stmp-story-status" class="stmp-status-bar" role="status"></div>
+            <div id="stmp-story-diff" class="stmp-members"></div>
+            <div class="stmp-row">
+              <button type="button" class="stmp-btn" id="stmp-story-publish">发布当前剧情包</button>
+              <button type="button" class="stmp-btn" id="stmp-story-check">检查本地配置</button>
+              <button type="button" class="stmp-btn" id="stmp-story-import">确认导入</button>
+            </div>
+          </details>
           <details>
             <summary>场外聊天</summary>
             <div class="stmp-log" id="stmp-ooc-log"></div>
@@ -159,8 +173,81 @@ function mountPanel() {
   const actionLabels = { submitted: '已准备', passed: '已跳过', pending: '待提交' };
   const apiLabels = { host: '房主 API', assigned: '指定玩家 API', round_robin: '轮换 API' };
   let configKey;
-  let actionReady = false;
   let submitting = false;
+  let composerForm;
+  let composerStateKey;
+  let composerError = '';
+  let storyPreview;
+  let storyBusy = false;
+  let storyImporting = false;
+  const actionIssue = () => {
+    if (!stmpClient.snapshot || !stmpClient.adapter.isRoomChatCurrent()) return '请切回联机聊天';
+    if (!stmpClient.connected) return '连接中断，草稿已保留';
+    if (stmpClient.syncing || storyImporting) return '正在同步，草稿已保留';
+    const { round } = stmpClient.snapshot;
+    const roundIssues = { LOBBY: '等待房主开始游戏', GENERATING: '正在生成，下一轮可以发送', PAUSED: '房间已暂停', FAILED: '等待房主处理生成失败' };
+    if (round.state !== 'COLLECTING') return roundIssues[round.state] ?? '本轮已锁定，草稿已保留';
+    return round.eligibleMemberIds.includes(stmpClient.memberId) ? '' : '当前轮次无需你行动';
+  };
+  const renderComposer = () => {
+    const snap = stmpClient.snapshot;
+    const active = Boolean(snap && stmpClient.adapter.isRoomChatCurrent());
+    const bar = $('composer');
+    const form = active ? doc.getElementById('send_form') : null;
+    if (form !== composerForm) {
+      composerForm?.classList.remove('stmp-composer-active');
+      composerForm = form;
+      if (form) {
+        form.classList.add('stmp-composer-active');
+        form.before(bar);
+      } else {
+        $('room-section').prepend(bar);
+      }
+    }
+    bar.hidden = !active;
+    if (!active) {
+      composerError = '';
+      composerStateKey = undefined;
+      return;
+    }
+    const { round } = snap;
+    const key = JSON.stringify([snap.roomId, round.roundId, round.state, stmpClient.connected, stmpClient.syncing]);
+    if (key !== composerStateKey) composerError = '';
+    composerStateKey = key;
+    const mine = round.actions[stmpClient.memberId]?.status;
+    const issue = actionIssue();
+    const counts = round.eligibleMemberIds.filter((id) => ['submitted', 'passed'].includes(round.actions[id]?.status)).length;
+    const status = composerError || (submitting ? '正在提交…' : issue) ||
+      (mine === 'submitted' ? '行动已提交，再次发送可更新' : mine === 'passed' ? '已跳过，再次发送可提交行动' : '在下方输入行动，点发送提交');
+    const message = `第 ${round.roundId} 轮 · ${counts}/${round.eligibleMemberIds.length} 已准备 · ${status}`;
+    if ($('composer-status').textContent !== message) $('composer-status').textContent = message;
+    bar.classList.toggle('stmp-composer-error', Boolean(composerError));
+    $('pass-btn').disabled = Boolean(issue) || submitting || mine === 'passed';
+    $('unready-btn').disabled = Boolean(issue) || submitting || !['submitted', 'passed'].includes(mine);
+  };
+  const renderStory = (snap, member, host, ready) => {
+    const bundleHash = snap.config.storyBundleHash;
+    const published = Boolean(bundleHash);
+    if (storyPreview && (storyPreview.roomId !== snap.roomId || storyPreview.hash !== bundleHash)) storyPreview = undefined;
+    const waiting = published ? snap.members.filter((item) =>
+      item.connected && item.memberId !== snap.hostMemberId && item.storyBundleHash !== bundleHash) : [];
+    const panel = $('story-panel');
+    if (published && panel.dataset.bundle !== bundleHash) panel.open = true;
+    panel.dataset.bundle = bundleHash ?? '';
+    panel.hidden = !host && !published;
+    $('story-status').textContent = storyBusy ? '正在处理剧情包…'
+      : !published ? '可发布当前角色卡、绑定世界书、聊天补全预设和生成正则'
+      : host && snap.round.state === 'LOBBY' && waiting.length ? '等待校验 · ' + waiting.map((item) => item.displayName).join('、')
+      : host && snap.round.state === 'LOBBY' ? '在线玩家已完成剧情包校验'
+      : member?.storyBundleHash === bundleHash ? '本地配置已通过校验'
+      : '已发布 · ' + snap.config.storyConfig?.characterName;
+    showRows($('story-diff'), storyPreview?.result.rows ?? []);
+    $('story-publish').hidden = !host || snap.round.state !== 'LOBBY';
+    $('story-check').hidden = !published;
+    $('story-import').hidden = !storyPreview || storyPreview.result.matched || snap.round.state !== 'LOBBY';
+    for (const id of ['story-publish', 'story-check', 'story-import']) $(id).disabled = storyBusy || !ready;
+    return waiting.length === 0;
+  };
   const renderCountdown = () => {
     const snap = stmpClient.snapshot;
     if (!snap) return;
@@ -199,25 +286,24 @@ function mountPanel() {
     }
     $('connect-section').classList.toggle('stmp-hidden', Boolean(snap));
     $('room-section').classList.toggle('stmp-hidden', !snap);
+    renderComposer();
     if (!snap) {
-      actionReady = false;
+      storyPreview = undefined;
+      $('story-panel').dataset.bundle = '';
       return;
     }
     const { round } = snap;
     const member = snap.members.find((item) => item.memberId === stmpClient.memberId);
     const host = member?.memberId === snap.hostMemberId;
-    const ready = stmpClient.connected && !stmpClient.syncing && stmpClient.adapter.isRoomChatCurrent();
-    actionReady = ready && round.state === 'COLLECTING' && round.eligibleMemberIds.includes(stmpClient.memberId);
-    $('submit-btn').disabled = !actionReady || submitting;
-    $('pass-btn').disabled = !actionReady;
-    $('unready-btn').disabled = !actionReady || round.actions[member?.memberId]?.status === 'pending';
+    const ready = stmpClient.connected && !stmpClient.syncing && !storyImporting && stmpClient.adapter.isRoomChatCurrent();
     $('opt-in').checked = member?.api.optIn ?? false;
     $('opt-in').disabled = !ready;
     $('avatar').disabled = !ready;
     $('ooc-send').disabled = !ready;
     $('host-tools').hidden = !host;
     for (const button of $('host-tools').querySelectorAll('button')) button.disabled = !ready;
-    const enabled = { start: round.state === 'LOBBY', pause: ['COLLECTING', 'GENERATING'].includes(round.state), resume: round.state === 'PAUSED', cancel: round.state === 'GENERATING', retry: round.state === 'FAILED', reopen: ['FAILED', 'PAUSED', 'GENERATING'].includes(round.state), 'force-lock': round.state === 'COLLECTING', 'force-pass': round.state === 'COLLECTING' };
+    const storyReady = renderStory(snap, member, host, ready);
+    const enabled = { start: round.state === 'LOBBY' && storyReady, pause: ['COLLECTING', 'GENERATING'].includes(round.state), resume: round.state === 'PAUSED', cancel: round.state === 'GENERATING', retry: round.state === 'FAILED', reopen: ['FAILED', 'PAUSED', 'GENERATING'].includes(round.state), 'force-lock': round.state === 'COLLECTING', 'force-pass': round.state === 'COLLECTING' };
     for (const [id, allowed] of Object.entries(enabled)) $(id).disabled = !ready || !allowed;
     $('lock').textContent = snap.locked ? '解锁房间' : '锁房';
     const sceneName = (id) => snap.scenes.find((scene) => scene.sceneId === id)?.name ?? id;
@@ -289,21 +375,26 @@ function mountPanel() {
 
   const submit = async () => {
     if (submitting) return;
-    if (!actionReady) throw new Error('当前无法提交行动，请检查回合资格与同步状态');
-    const textarea = doc.querySelector('#send_textarea');
+    const issue = actionIssue();
+    if (issue) throw new Error(issue);
+    const textarea = doc.getElementById('send_textarea');
     const draft = textarea?.value;
-    if (!draft?.trim()) throw new Error('请先在酒馆原生输入框填写行动');
+    const content = draft?.trim();
+    if (!content) throw new Error('请先输入行动');
+    if (content.length > 16000) throw new Error('行动最多 16000 字符，草稿已保留');
+    const session = stmpClient.sessionVersion;
+    composerError = '';
     submitting = true;
-    $('submit-btn').disabled = true;
+    renderComposer();
     try {
-      await stmpClient.request('round.submit', { ...roundDetails(), content: draft.trim() }, 'round.accepted');
-      if (textarea.value === draft && stmpClient.adapter.isRoomChatCurrent()) {
+      await stmpClient.request('round.submit', { ...roundDetails(), content }, 'round.accepted');
+      if (stmpClient.sessionVersion === session && stmpClient.adapter.isRoomChatCurrent() && textarea.value === draft) {
         textarea.value = '';
         textarea.dispatchEvent(new Event('input', { bubbles: true }));
       }
     } finally {
       submitting = false;
-      $('submit-btn').disabled = !actionReady;
+      renderComposer();
     }
   };
   bind('create-btn', () => enter(true));
@@ -314,16 +405,18 @@ function mountPanel() {
     if (!globalThis.confirm('将从已提交剧情与最后变量快照创建新房间。确认导入？')) return;
     await enter(true, JSON.parse(await file.text()));
   });
-  bind('submit-btn', submit);
   bind('pass-btn', () => send('round.pass', roundDetails()));
   bind('unready-btn', () => {
     const action = stmpClient.snapshot.round.actions[stmpClient.memberId];
-    const textarea = doc.querySelector('#send_textarea');
+    const textarea = doc.getElementById('send_textarea');
+    send('round.unready', roundDetails());
     if (textarea && !textarea.value && action?.content) {
       textarea.value = action.content;
       textarea.dispatchEvent(new Event('input', { bubbles: true }));
     }
-    send('round.unready', roundDetails());
+    composerError = '';
+    textarea?.focus();
+    renderComposer();
   });
   bind('sync-btn', () => stmpClient.connected ? stmpClient.requestSnapshot() : stmpClient.reconnect());
   bind('leave-btn', async () => {
@@ -352,9 +445,64 @@ function mountPanel() {
     $('ooc-input').value = '';
   });
   bind('view-scene', render, 'change');
+  const operateStory = async (operation) => {
+    if (storyBusy) return;
+    storyBusy = true;
+    render();
+    try {
+      await operation();
+    } finally {
+      storyBusy = false;
+      render();
+    }
+  };
+  bind('story-publish', () => operateStory(async () => {
+    const roomId = stmpClient.roomId;
+    const bundle = await stmpClient.adapter.buildStoryBundle($('mvu-mode').value);
+    if (!globalThis.confirm(`将向房间成员分享「${bundle.card.name}」的剧情包，包括角色卡文本、绑定世界书、生成正则和聊天补全预设。确认发布？`)) return;
+    if (stmpClient.roomId !== roomId || stmpClient.snapshot?.hostMemberId !== stmpClient.memberId) throw new Error('房间或房主已变化');
+    await stmpClient.publishStoryBundle(bundle);
+    $('story-panel').open = true;
+  }));
+  bind('story-check', () => operateStory(async () => {
+    const preview = await stmpClient.readStoryBundle();
+    const result = await stmpClient.adapter.inspectStoryBundle(preview.bundle);
+    preview.assertCurrent();
+    storyPreview = { ...preview, result };
+    stmpClient.acknowledgeStoryBundle(preview.hash, result.matched);
+  }));
+  bind('story-import', () => operateStory(async () => {
+    const preview = storyPreview;
+    if (!preview || stmpClient.snapshot?.round.state !== 'LOBBY') throw new Error('请在准备室检查并导入剧情包');
+    preview.assertCurrent();
+    if (!globalThis.confirm(`导入房主发布的「${preview.bundle.card.name}」，并为当前联机聊天使用该角色卡和预设？随包提供的生成正则会在该角色卡上启用。`)) return;
+    const assertCurrent = () => {
+      preview.assertCurrent();
+      if (stmpClient.snapshot.round.state !== 'LOBBY') throw new Error('房间已开局，请先重新检查剧情配置');
+    };
+    storyImporting = true;
+    render();
+    try {
+      const result = await stmpClient.adapter.installStoryBundle(preview.bundle, preview.hash, preview.roomId, assertCurrent);
+      await stmpClient.syncChat();
+      assertCurrent();
+      storyPreview = { ...preview, result };
+      stmpClient.persistSession();
+      stmpClient.acknowledgeStoryBundle(preview.hash, result.matched);
+    } finally {
+      storyImporting = false;
+    }
+  }));
   bind('start', async () => {
     const storyConfig = { ...await stmpClient.adapter.readStoryContext(), mvuMode: $('mvu-mode').value };
-    send('config.update', { storyConfig });
+    const current = stmpClient.snapshot.config;
+    if (current.storyBundleHash) {
+      if (current.storyConfig.contextHash !== storyConfig.contextHash || current.storyConfig.mvuMode !== storyConfig.mvuMode) {
+        throw new Error('房主当前配置已变化，请重新发布剧情包后开局');
+      }
+    } else {
+      send('config.update', { storyConfig });
+    }
     send('room.start');
   });
   bind('export', async () => render({ archive: await (await stmpClient.roomFile('archives')).json() }));
@@ -399,26 +547,44 @@ function mountPanel() {
   const capture = (event) => {
     if (!stmpClient.adapter.isRoomChatCurrent()) return;
     const target = event.target;
-    const typing = event.type === 'keydown' && event.key === 'Enter' && !event.shiftKey &&
-      !event.isComposing && target?.id === 'send_textarea' && stmpClient.adapter.getContext()?.shouldSendOnEnter?.();
+    const typing = event.type === 'keydown' && event.key === 'Enter' && target?.id === 'send_textarea' &&
+      !event.shiftKey && !event.altKey && !event.metaKey && !event.isComposing && event.keyCode !== 229 &&
+      stmpClient.adapter.getContext()?.shouldSendOnEnter?.();
     const clicking = event.type === 'click' && target?.closest?.('#send_but');
+    const formSubmit = event.type === 'submit' && target?.id === 'send_form';
     const editing = event.type === 'click' && target?.closest?.('#option_regenerate, #option_continue, #option_delete_mes, .mes_edit, .swipe_left, .swipe_right');
-    if (!typing && !clicking && !editing) return;
+    if (!typing && !clicking && !formSubmit && !editing) return;
     event.preventDefault();
     event.stopImmediatePropagation();
-    if (typing || clicking) void submit().catch((error) => stmpClient.notify({ error: error.message }));
-    else stmpClient.notify({ error: '联机聊天楼层由房间维护。' });
+    if (event.repeat) return;
+    if (editing) {
+      stmpClient.notify({ error: '联机聊天楼层由房间维护。' });
+      return;
+    }
+    const session = stmpClient.sessionVersion;
+    void submit().catch((error) => {
+      if (stmpClient.sessionVersion !== session) return;
+      composerError = error.message;
+      renderComposer();
+    });
   };
   stmpClient.onChange(render);
   doc.addEventListener('click', capture, true);
   doc.addEventListener('keydown', capture, true);
+  doc.addEventListener('submit', capture, true);
+  doc.addEventListener('input', (event) => {
+    if (event.target?.id !== 'send_textarea' || !composerError) return;
+    composerError = '';
+    renderComposer();
+  });
   setInterval(renderCountdown, 1000);
   const ctx = stmpClient.adapter.getContext();
   const events = ctx?.eventTypes ?? ctx?.event_types;
   for (const event of [events?.MESSAGE_EDITED, events?.MESSAGE_DELETED, events?.MESSAGE_SWIPED, events?.MESSAGE_SENT, events?.MESSAGE_RECEIVED]) {
     if (!event) continue;
     ctx.eventSource.on(event, () => {
-      if (!stmpClient.syncing && stmpClient.adapter.isRoomChatCurrent() && !stmpClient.adapter.isApplyingRemoteCommit && !stmpClient.generation) {
+      if (!storyImporting && !stmpClient.syncing && stmpClient.adapter.isRoomChatCurrent() &&
+          !stmpClient.adapter.isApplyingRemoteCommit && !stmpClient.generation) {
         stmpClient.requestSnapshot();
       }
     });
