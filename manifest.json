@@ -1,0 +1,11 @@
+{
+  "display_name": "ST Multiplayer (多人联机)",
+  "loading_order": 50,
+  "requires": [],
+  "optional": [],
+  "js": "src/index.js",
+  "css": "style.css",
+  "author": "ST Multiplayer Contributors",
+  "version": "0.1.0",
+  "generate_interceptor": "stmpGenerateInterceptor"
+}

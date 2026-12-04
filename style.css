@@ -1,0 +1,144 @@
+.stmp-container {
+  border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.16));
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin: 8px 0;
+  background: var(--SmartThemeBlurTintColor, rgba(20, 22, 28, 0.72));
+  color: var(--SmartThemeBodyColor, #e5e7eb);
+  font-size: 13px;
+}
+
+.stmp-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.stmp-body {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.stmp-hidden {
+  display: none !important;
+}
+
+.stmp-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.stmp-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.stmp-label {
+  font-size: 12px;
+  opacity: 0.85;
+}
+
+.stmp-input,
+.stmp-textarea {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.2));
+  background: rgba(0, 0, 0, 0.25);
+  color: inherit;
+}
+
+.stmp-textarea {
+  min-height: 70px;
+  resize: vertical;
+}
+
+.stmp-btn {
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: rgba(255, 255, 255, 0.08);
+  color: inherit;
+  cursor: pointer;
+}
+
+.stmp-btn-primary {
+  background: #2563eb;
+  border-color: #3b82f6;
+  color: #fff;
+}
+
+.stmp-btn-danger {
+  background: #b91c1c;
+  border-color: #ef4444;
+  color: #fff;
+}
+
+.stmp-btn-sm {
+  padding: 3px 8px;
+  font-size: 12px;
+}
+
+.stmp-status-bar {
+  font-size: 12px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: rgba(37, 99, 235, 0.16);
+}
+
+.stmp-members {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.stmp-member {
+  font-size: 12px;
+  padding: 4px 6px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.stmp-error {
+  color: #fca5a5;
+  font-size: 12px;
+  min-height: 16px;
+}
+
+.stmp-log {
+  max-height: 14rem;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.stmp-avatar {
+  width: 1.5rem;
+  height: 1.5rem;
+  border-radius: 50%;
+  object-fit: cover;
+  vertical-align: middle;
+  margin-inline-end: 0.4rem;
+}
+
+.stmp-row > .stmp-input {
+  flex: 1 1 10rem;
+  width: auto;
+}
+
+.stmp-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+@media (max-width: 600px) {
+  .stmp-container { padding: 8px; }
+  .stmp-btn { min-height: 36px; }
+}
