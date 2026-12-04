@@ -11,6 +11,22 @@ globalThis.stmpGenerateInterceptor = function stmpGenerateInterceptor(_chat, _co
   stmpClient.notify({ error: '联机聊天由房间回合推进，请先提交行动。' });
 };
 
+function sceneHistoryBody(content) {
+  if (typeof content !== 'string') return '';
+  let body = content.trim();
+  const json = body.match(/^```json\s*([\s\S]*?)\r?\n[ \t]*```(?=\s|$)/i)?.[1]?.trim() ?? body;
+  if (json.startsWith('{') && json.endsWith('}')) {
+    try {
+      const parsed = JSON.parse(json);
+      if (typeof parsed.content === 'string') body = parsed.content.trim();
+    } catch {
+      // Plain story text can start with a brace.
+    }
+  }
+  const sections = [...body.matchAll(/<content(?:\s[^>]*)?>([\s\S]*?)<\/content\s*>/gi)];
+  return sections.length ? sections.map(([, text]) => text.trim()).filter(Boolean).join('\n\n') : body;
+}
+
 function mountPanel() {
   const doc = globalThis.document;
   if (!doc || doc.getElementById('stmp-root')) return;
@@ -501,10 +517,9 @@ function mountPanel() {
     updateSelect($('view-scene'), [['', '公共剧情'], ...scenes, ...[...historic].filter((id) => !known.has(id)).map((id) => [id, (labelsByScene.get(id) ?? id) + '（历史场景）'])]);
     const view = $('view-scene').value;
     $('scene-request').disabled = !ready || !known.has(view) || member?.sceneId === view;
-    showRows($('scene-history'), snap.messages.filter((message) => message.role === 'assistant').flatMap((message) => {
-      const content = view ? message.extra?.sceneOutputs?.[view] : message.extra?.publicContent ?? message.content;
-      return content ? ['第 ' + message.roundId + ' 轮 · ' + content] : [];
-    }));
+    showRows($('scene-history'), snap.messages.filter((message) => message.role === 'assistant')
+      .map((message) => sceneHistoryBody(view ? message.extra?.sceneOutputs?.[view] : message.extra?.publicContent ?? message.content))
+      .filter(Boolean));
     updateSelect($('target-member'), snap.members.map((item) => [item.memberId, item.displayName]));
     updateSelect($('target-scene'), scenes);
     updateSelect($('source-scene'), scenes);
