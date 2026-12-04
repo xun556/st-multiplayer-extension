@@ -1,0 +1,10 @@
+{
+  "name": "@st-mp/extension",
+  "version": "0.1.1",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "node --check src/index.js && node --check src/client.js && node --check src/stAdapter.js && node --check src/probe.js"
+  }
+}

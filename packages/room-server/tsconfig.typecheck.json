@@ -1,0 +1,10 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "rootDir": "../..",
+    "paths": {
+      "@st-mp/protocol": ["../protocol/src/index.ts"]
+    },
+    "noEmit": true
+  }
+}

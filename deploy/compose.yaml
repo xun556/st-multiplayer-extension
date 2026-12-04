@@ -1,0 +1,34 @@
+services:
+  rooms:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    environment:
+      STMP_ALLOWED_ORIGINS: ${STMP_ALLOWED_ORIGINS:?Set STMP_ALLOWED_ORIGINS in deploy/.env}
+      STMP_CLOSED_RETENTION_DAYS: ${STMP_CLOSED_RETENTION_DAYS:-0}
+    volumes:
+      - rooms:/var/lib/stmp
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8787/health').then(r => { if (!r.ok) process.exit(1) }).catch(() => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  caddy:
+    image: caddy:2-alpine
+    environment:
+      STMP_DOMAIN: ${STMP_DOMAIN:?Set STMP_DOMAIN in deploy/.env}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    restart: unless-stopped
+
+volumes:
+  rooms:
+  caddy-data:
+  caddy-config:

@@ -1,0 +1,30 @@
+{
+  "entries": {
+    "0": {
+      "uid": 0,
+      "key": ["车站", "候车厅", "月台"],
+      "keysecondary": [],
+      "comment": "海岸车站布局",
+      "content": "候车厅和月台之间隔着厚玻璃门。候车厅能看到月台上的身影，但门关上时听不见月台一侧的谈话。",
+      "constant": false,
+      "selective": false,
+      "order": 100,
+      "position": 0,
+      "disable": false,
+      "probability": 100,
+      "useProbability": true
+    },
+    "1": {
+      "uid": 1,
+      "key": [],
+      "keysecondary": [],
+      "comment": "[InitVar] 开局变量",
+      "content": "gold: 100\nstation:\n  power_on: true",
+      "constant": false,
+      "selective": false,
+      "order": 100,
+      "position": 0,
+      "disable": true
+    }
+  }
+}
