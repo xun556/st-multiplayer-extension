@@ -19,6 +19,20 @@ function readStoryCard(character) {
   return { fields: pickFields(fields, cardFields), depthPrompt: fields.extensions?.depth_prompt };
 }
 
+export function sceneHistoryBody(content) {
+  if (typeof content !== 'string') return '';
+  let body = content.trim();
+  const json = body.match(/^```json\s*([\s\S]*?)\r?\n[ \t]*```(?=\s|$)/i)?.[1]?.trim() ?? body;
+  if (json.startsWith('{') && json.endsWith('}')) {
+    try {
+      const parsed = JSON.parse(json);
+      if (typeof parsed?.content === 'string') body = parsed.content.trim();
+    } catch { /* Plain story text can start with a brace. */ }
+  }
+  const sections = [...body.matchAll(/<content(?:\s[^>]*)?>([\s\S]*?)<\/content\s*>/gi)];
+  return sections.length ? sections.map(([, text]) => text.trim()).filter(Boolean).join('\n\n') : body;
+}
+
 export class STAdapter {
   constructor(root = globalThis) {
     this.root = root;
@@ -78,6 +92,39 @@ export class STAdapter {
       providerLabel: safeLabel(ctx?.mainApi === 'openai' ? ctx.chatCompletionSettings?.chat_completion_source : ctx?.mainApi, 80),
       modelLabel: optIn && ctx?.mainApi === 'openai' ? safeLabel(ctx.getChatCompletionModel?.(), 120) : undefined,
     };
+  }
+
+  readGenerationChoices() {
+    const ctx = this.getContext();
+    const profiles = typeof ctx?.SlashCommandParser?.commands?.profile?.callback === 'function'
+      ? ctx.extensionSettings?.connectionManager?.profiles ?? [] : [];
+    const manager = ctx?.mainApi === 'openai' ? ctx.getPresetManager?.('openai') : undefined;
+    return {
+      profiles: profiles.map(({ id, name }) => [id, name]),
+      presets: manager?.getAllPresets?.() ?? [],
+      currentPreset: manager?.getSelectedPresetName(),
+    };
+  }
+
+  async switchConnectionProfile(id, assertCurrent) {
+    const ctx = this.assertChatAvailable();
+    const manager = ctx.mainApi === 'openai' ? ctx.getPresetManager?.('openai') : undefined;
+    const before = manager?.getSelectedPresetName();
+    const connections = ctx.extensionSettings?.connectionManager;
+    const profile = connections?.profiles.find((entry) => entry.id === id);
+    const command = ctx.SlashCommandParser?.commands?.profile;
+    if (!profile || typeof command?.callback !== 'function') throw new Error('请先在 SillyTavern 保存连接配置');
+    assertCurrent();
+    // Call the registered ST 1.19.1 command directly so profile names stay literal.
+    await command.callback({ await: 'true', timeout: '8000' }, profile.name);
+    assertCurrent();
+    if (connections.selectedProfile !== id) throw new Error('SillyTavern 未选中所请求的连接配置');
+    if (before && this.getContext()?.mainApi === 'openai' && manager.getSelectedPresetName() !== before) {
+      const value = manager.findPreset(before);
+      if (value != null) await this.applyStoryPreset(this.getContext(), () => manager.selectPreset(value));
+    }
+    assertCurrent();
+    this.readApiCapability(true);
   }
 
   async hash(value) {
@@ -228,6 +275,70 @@ export class STAdapter {
     }
   }
 
+  async applyBundlePreset(ctx, manager, bundle, hash) {
+    const name = 'STMP ' + hash.slice(0, 20);
+    const preset = Object.fromEntries(Object.entries(pickFields(bundle.preset, presetFields))
+      .filter(([, value]) => value !== undefined).map(([key, value]) => [nativePresetKeys[key] ?? key, value]));
+    const stored = manager.findPreset(name);
+    if (stored != null && await this.hash(manager.getCompletionPresetByName(name)) !== await this.hash(preset)) {
+      throw new Error('本地同名剧情包预设已被修改，请在 ST 中为它改名后重试');
+    }
+    await this.applyStoryPreset(ctx, async () => {
+      if (stored != null) {
+        await manager.selectPreset(stored);
+      } else {
+        const { getPresetApplicationPromise } = await import('/scripts/openai.js');
+        await manager.savePreset(name, preset);
+        await getPresetApplicationPromise();
+      }
+    });
+  }
+
+  async changeRoomPreset(ctx, name, apply, verify) {
+    const manager = ctx.mainApi === 'openai' ? ctx.getPresetManager?.('openai') : undefined;
+    if (!manager) throw new Error('请在 SillyTavern 启用聊天补全');
+    const original = manager.getSelectedPresetName();
+    try {
+      await apply(manager);
+      const result = await verify();
+      this.storyPreset ??= { original, active: name };
+      this.storyPreset.active = name;
+      return result;
+    } catch (error) {
+      const value = manager.findPreset(original);
+      if (manager.getSelectedPresetName() === name && name !== original && value != null) {
+        await this.applyStoryPreset(ctx, () => manager.selectPreset(value));
+      }
+      throw error;
+    }
+  }
+
+  async selectRoomPreset(name, verify) {
+    const ctx = this.assertChatAvailable();
+    return this.changeRoomPreset(ctx, name, async (manager) => {
+      const value = manager.findPreset(name);
+      if (value == null) throw new Error('所选预设已不存在，请重新选择');
+      await this.applyStoryPreset(ctx, () => manager.selectPreset(value));
+    }, verify);
+  }
+
+  async installUpdatedRoomPreset(bundle, hash, assertCurrent) {
+    const ctx = this.assertChatAvailable();
+    const current = await this.inspectStoryBundle(bundle);
+    if (current.mismatched.some((part) => part !== 'preset')) {
+      throw new Error('局内导入预设需要先匹配房间的角色卡、世界书和生成正则');
+    }
+    assertCurrent();
+    if (current.matched) return current;
+    return this.changeRoomPreset(ctx, 'STMP ' + hash.slice(0, 20),
+      (manager) => this.applyBundlePreset(ctx, manager, bundle, hash), async () => {
+        const result = await this.inspectStoryBundle(bundle);
+        if (!result.matched) throw new Error('应用后生成预设仍与房间配置不同');
+        assertCurrent();
+        return result;
+      });
+  }
+
   async installStoryBundle(bundle, hash, roomId, assertCurrent) {
     const ctx = this.assertChatAvailable();
     const manager = ctx.getPresetManager?.('openai');
@@ -235,9 +346,7 @@ export class STAdapter {
     const previousRoomChat = this.roomChat;
     const originalPreset = manager.getSelectedPresetName();
     const oldAvatar = ctx.characters[ctx.characterId].avatar;
-    const [regex, { getPresetApplicationPromise }] = await Promise.all([
-      import('/scripts/extensions/regex/engine.js'), import('/scripts/openai.js'),
-    ]);
+    const regex = await import('/scripts/extensions/regex/engine.js');
     const globalScripts = regexContext(regex.getScriptsByType(regex.SCRIPT_TYPES.GLOBAL, { allowedOnly: true }));
     if (await this.hash(globalScripts) !== await this.hash(regexContext(bundle.regex).slice(0, globalScripts.length))) {
       throw new Error('本地启用的全局生成正则与剧情包顺序不同。请在 ST 调整全局正则后重试');
@@ -246,12 +355,6 @@ export class STAdapter {
       ...script, id: this.root.crypto.randomUUID(), disabled: false, markdownOnly: false,
     }));
     const presetName = 'STMP ' + hash.slice(0, 20);
-    const preset = Object.fromEntries(Object.entries(pickFields(bundle.preset, presetFields))
-      .filter(([, value]) => value !== undefined).map(([key, value]) => [nativePresetKeys[key] ?? key, value]));
-    const storedPreset = manager.findPreset(presetName);
-    if (storedPreset != null && await this.hash(manager.getCompletionPresetByName(presetName)) !== await this.hash(preset)) {
-      throw new Error('本地同名剧情包预设已被修改，请在 ST 中为它改名后重试');
-    }
 
     assertCurrent();
     const world = await this.installStoryBook(ctx, bundle.book, hash);
@@ -267,14 +370,7 @@ export class STAdapter {
       this.roomChat = null;
       await this.openRoomChat(roomId);
       assertCurrent();
-      await this.applyStoryPreset(ctx, async () => {
-        if (storedPreset == null) {
-          await manager.savePreset(presetName, preset);
-          await getPresetApplicationPromise();
-        } else {
-          await manager.selectPreset(storedPreset);
-        }
-      });
+      await this.applyBundlePreset(ctx, manager, bundle, hash);
       const result = await this.inspectStoryBundle(bundle);
       if (!result.matched) {
         throw new Error('导入后配置仍有差异：' + result.mismatched.map((key) => storyParts[key]).join('、') +
@@ -321,17 +417,26 @@ export class STAdapter {
     return Boolean(chat && ctx?.chatId === chat.name && !ctx.groupId && ctx.characters?.[ctx.characterId]?.avatar === chat.avatar);
   }
 
-  async openRoomChat(roomId) {
+  async openRoomChat(roomId, preferredAvatar = this.roomChat?.avatar) {
     if (!/^room_[a-f0-9]{12}$/.test(roomId)) throw new Error('房间标识无效');
+    const name = `STMP-${roomId}`;
+    const previous = this.getContext();
+    const previousAvatar = previous?.characters?.[previous.characterId]?.avatar;
+    if (!this.roomChat && !this.previousChat && !previous?.groupId && previousAvatar && previous.chatId && previous.chatId !== name) {
+      this.previousChat = { avatar: previousAvatar, name: previous.chatId };
+    }
+    if (preferredAvatar && (preferredAvatar !== previousAvatar || previous?.groupId)) {
+      const target = previous?.characters?.findIndex((character) => character.avatar === preferredAvatar);
+      if (!(target >= 0) || typeof previous.selectCharacterById !== 'function') throw new Error('找不到之前联机使用的角色卡');
+      await previous.selectCharacterById(target, { switchMenu: false });
+    }
     const ctx = this.assertChatAvailable();
     const character = ctx.characters?.[ctx.characterId];
     const avatar = character?.avatar;
     const initialGreeting = character?.first_mes || character?.data?.first_mes;
-    const name = `STMP-${roomId}`;
-    if (!avatar || (this.roomChat && this.roomChat.avatar !== avatar)) {
+    if (!avatar || (preferredAvatar && preferredAvatar !== avatar)) {
       throw new Error('请切回加入房间时选择的叙事角色');
     }
-    if (!this.roomChat && !this.previousChat && ctx.chatId !== name) this.previousChat = { avatar, name: ctx.chatId };
     const roomChat = { avatar, name };
     this.roomChat = roomChat;
     const events = ctx.eventTypes ?? ctx.event_types;
@@ -381,6 +486,18 @@ export class STAdapter {
     if (!isCurrent()) throw new Error('无法打开联机专用聊天');
     if (inserted) await this.getContext().saveChat?.();
     this.guardSlashCommands();
+  }
+
+  async restoreRoomPreset() {
+    if (!this.storyPreset) return;
+    const ctx = this.getContext();
+    const manager = ctx?.mainApi === 'openai' ? ctx.getPresetManager?.('openai') : undefined;
+    const original = manager?.getSelectedPresetName();
+    if (!original || original === this.storyPreset.active) return;
+    const value = manager.findPreset(this.storyPreset.active);
+    if (value == null) return;
+    await this.applyStoryPreset(ctx, () => manager.selectPreset(value));
+    this.storyPreset.original = original;
   }
 
   async closeRoomChat() {
@@ -443,6 +560,82 @@ export class STAdapter {
     if (!this.isRoomChatCurrent()) throw new Error('已切换聊天，请重新同步');
     await ctx.printMessages();
     return true;
+  }
+
+  renderSceneMessages(snapshot, memberId) {
+    const doc = this.root.document;
+    if (!doc) return;
+    const member = snapshot?.members.find((item) => item.memberId === memberId);
+    if (!member || !this.isRoomChatCurrent()) {
+      for (const element of doc.querySelectorAll('#chat .stmp-scene-output')) element.remove();
+      return;
+    }
+    const records = snapshot.messages;
+    const localChat = this.getContext().chat;
+    const names = new Map([...snapshot.scenes, ...(snapshot.mergedScenes ?? [])].map((scene) => [scene.sceneId, scene.name]));
+    const textElement = (tag, value) => {
+      const element = doc.createElement(tag);
+      element.textContent = value;
+      return element;
+    };
+    const appendScene = (container, name, body) => {
+      if (body) container.append(textElement('h4', name), textElement('p', body));
+    };
+
+    // ST 1.19.1 supplies stable message indices on its rendered chat rows. Leave the raw message available to ST and plugins.
+    for (const row of doc.querySelectorAll('#chat .mes[mesid]')) {
+      const local = localChat[Number(row.getAttribute('mesid'))]?.extra?.stmp;
+      const recordIndex = local && records[local.seq - 1]?.messageId === local.messageId
+        ? local.seq - 1 : local ? records.findIndex((record) => record.messageId === local.messageId) : -1;
+      const record = records[recordIndex];
+      const raw = row.querySelector('.mes_text');
+      if (!raw) continue;
+      const current = raw.parentElement.querySelector(':scope > .stmp-scene-output');
+      const sceneOutputs = record?.extra?.sceneOutputs;
+      const outputs = sceneOutputs && typeof sceneOutputs === 'object' && !Array.isArray(sceneOutputs)
+        ? Object.entries(sceneOutputs).filter(([, content]) => typeof content === 'string' && content.trim()) : [];
+      if (record?.role !== 'assistant' || !outputs.length) {
+        current?.remove();
+        continue;
+      }
+
+      const { publicContent, memberScenes, sceneNames } = record.extra;
+      const actions = records[recordIndex - 1]?.extra?.actions;
+      const ownScene = memberScenes ? memberScenes[memberId] :
+        (Array.isArray(actions) && actions.find((action) => action?.memberId === memberId)?.sceneId) || member.sceneId;
+      const nameOf = (id) => typeof sceneNames?.[id] === 'string' ? sceneNames[id] : names.get(id) ?? id;
+      const key = JSON.stringify([record.messageId, ownScene, outputs.map(([id]) => nameOf(id))]);
+      if (current?.dataset.key === key) {
+        if (current.nextElementSibling !== raw) raw.before(current);
+        continue;
+      }
+
+      const panel = doc.createElement('section');
+      panel.className = 'stmp-scene-output';
+      panel.dataset.key = key;
+      appendScene(panel, '公共剧情', sceneHistoryBody(publicContent));
+      const own = outputs.find(([id]) => id === ownScene);
+      if (own) appendScene(panel, nameOf(ownScene), sceneHistoryBody(own[1]));
+      const other = outputs.filter(([id]) => id !== ownScene);
+      if (other.length) {
+        const details = doc.createElement('details');
+        details.append(textElement('summary', '其他场景'));
+        for (const [id, content] of other) appendScene(details, nameOf(id), sceneHistoryBody(content));
+        panel.append(details);
+      }
+      const original = textElement('button', '展开原始楼层');
+      original.type = 'button';
+      original.className = 'stmp-original-toggle';
+      original.setAttribute('aria-expanded', 'false');
+      original.addEventListener('click', () => {
+        const expanded = panel.classList.toggle('stmp-original-open');
+        original.setAttribute('aria-expanded', String(expanded));
+        original.textContent = expanded ? '收起原始楼层' : '展开原始楼层';
+      });
+      panel.append(original);
+      current?.remove();
+      raw.before(panel);
+    }
   }
 
   cancelGeneration() {
@@ -568,6 +761,7 @@ export class STAdapter {
    */
   async runAuthorizedGeneration({ generationId, roundId, revision, combinedUserPrompt, latestVariables, config, signal, onStage }) {
     signal?.throwIfAborted();
+    if (this.changingGenerationSettings) throw new Error('本地正在切换 API 或预设，请切换完成后重试');
     const ctx = this.getContext();
     if (!this.isRoomChatCurrent() || typeof ctx?.generate !== 'function' || ctx.onlineStatus === 'no_connection') {
       throw new Error('请打开联机专用聊天并确认 SillyTavern 已连接本地 API');

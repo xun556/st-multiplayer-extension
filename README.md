@@ -1,5 +1,14 @@
 # ST Multiplayer 多人联机
 
+## 0.1.3
+
+- 房主可以复制完整邀请，准备室会提示在线人数、API 授权和剧情校验缺哪一项。
+- 「暂停留房」可以保留成员、剧情和已提交行动，玩家用同一浏览器返回后可继续原回合。修复最后一个待提交成员离开后回合卡住的问题。
+- 场外消息以带人名的弹幕显示。分头行动时，聊天楼层显示公共剧情和玩家当轮所在场景。
+- 指定 API 执行者与成员管理使用不同的选项。运行探针和生成诊断集中在「排障」。
+
+房主请先更新 [房间服务](https://github.com/xun556/st-multiplayer-extension/tree/room-server) 并重启，再让玩家通过 SillyTavern 的扩展管理更新。手动安装可下载 [0.1.3 ZIP](https://github.com/xun556/st-multiplayer-extension/archive/refs/tags/v0.1.3.zip)。
+
 ## 0.1.2
 
 - 房间面板显示等待玩家提交、等待生成或本机同步的时长。

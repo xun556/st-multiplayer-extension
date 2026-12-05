@@ -2,6 +2,7 @@ import { STAdapter } from './stAdapter.js';
 
 const PROTOCOL_VERSION = '1.0.0';
 const STORAGE_KEY = 'stmp.session';
+const SAVED_ROOM_KEY = 'stmp.savedRoomKey';
 
 export class StmpClient {
   constructor(root = globalThis) {
@@ -10,6 +11,7 @@ export class StmpClient {
     this.ws = null;
     this.connected = false;
     this.syncing = false;
+    this.leaving = false;
     this.roomId = null;
     this.memberId = null;
     this.sessionToken = null;
@@ -59,7 +61,7 @@ export class StmpClient {
         for (const request of this.pending.values()) request.reject(new Error('房间连接已断开'));
         this.notify();
         if (code === 4001) {
-          void this.leaveLocal('此房间会话已在其他页面恢复');
+          void this.leaveLocal('此房间会话已在其他页面恢复', { forgetSaved: false });
         } else {
           this.scheduleReconnect();
         }
@@ -101,26 +103,65 @@ export class StmpClient {
     });
   }
 
-  persistSession() {
+  savedRoomKey(create = false) {
+    const settings = this.adapter.getContext()?.accountStorage;
+    let id = settings?.getItem(SAVED_ROOM_KEY);
+    if (!id && create && settings) {
+      id = this.root.crypto.getRandomValues(new Uint32Array(4)).join('-');
+      settings.setItem(SAVED_ROOM_KEY, id);
+    }
+    return id ? `stmp.savedRoom.${id}` : null;
+  }
+
+  savedRoom() {
+    try {
+      const key = this.savedRoomKey();
+      const saved = key && JSON.parse(this.root.localStorage?.getItem(key) ?? 'null');
+      return saved?.url && saved.token && saved.roomId ? saved : null;
+    } catch {
+      return null;
+    }
+  }
+
+  persistSession({ rememberRoom = true } = {}) {
+    const saved = {
+      url: this.url, token: this.sessionToken, roomId: this.roomId, roomName: this.snapshot?.name,
+      roomAvatar: this.adapter.roomChat?.avatar ?? this.savedRoomAvatar,
+      previousChat: this.adapter.previousChat, storyPreset: this.adapter.storyPreset,
+    };
     try {
       if (this.sessionToken) {
-        this.root.sessionStorage?.setItem(STORAGE_KEY, JSON.stringify({
-          url: this.url, token: this.sessionToken, previousChat: this.adapter.previousChat, storyPreset: this.adapter.storyPreset,
-        }));
+        this.root.sessionStorage?.setItem(STORAGE_KEY, JSON.stringify(saved));
       } else {
         this.root.sessionStorage?.removeItem(STORAGE_KEY);
       }
     } catch { /* Storage can be disabled in a browser. */ }
+    if (rememberRoom && saved.token && saved.roomId && saved.roomAvatar) {
+      try {
+        const key = this.savedRoomKey(true);
+        if (key) this.root.localStorage?.setItem(key, JSON.stringify(saved));
+      } catch { /* Reconnect in the current tab still works without local storage. */ }
+    }
   }
 
-  async restore() {
-    if (this.ws || this.sessionToken) return;
-    let saved;
-    try { saved = JSON.parse(this.root.sessionStorage?.getItem(STORAGE_KEY) ?? 'null'); } catch { return; }
+  async restore(fromBrowser = false) {
+    if (this.leaving || this.sessionToken || (!fromBrowser && this.ws)) return;
+    let saved = fromBrowser ? this.savedRoom() : null;
+    if (!fromBrowser) {
+      try { saved = JSON.parse(this.root.sessionStorage?.getItem(STORAGE_KEY) ?? 'null'); } catch { return; }
+    }
     if (!saved?.url || !saved.token) return;
+    if (this.ws) {
+      const ws = this.ws;
+      this.ws = null;
+      this.connected = false;
+      ws.close();
+    }
     this.sessionToken = saved.token;
     this.url = saved.url;
-    this.adapter.previousChat = saved.previousChat ?? null;
+    this.savedRoomAvatar = saved.roomAvatar;
+    const currentChat = this.adapter.getContext()?.chatId;
+    this.adapter.previousChat = !fromBrowser || currentChat === `STMP-${saved.roomId}` ? saved.previousChat ?? null : null;
     this.adapter.storyPreset = saved.storyPreset ?? null;
     await this.reconnect();
   }
@@ -148,7 +189,11 @@ export class StmpClient {
 
   async syncChat(reopen = false) {
     if (!this.snapshot) return;
-    if (reopen) await this.adapter.openRoomChat(this.roomId);
+    if (reopen) {
+      await this.adapter.openRoomChat(this.roomId, this.savedRoomAvatar);
+      if (this.savedRoomAvatar) await this.adapter.restoreRoomPreset();
+      this.savedRoomAvatar = null;
+    }
     if (!this.adapter.isRoomChatCurrent()) throw new Error('请返回联机聊天并重新同步');
     const { messages, latestVariables } = this.snapshot;
     let changed = await this.adapter.reconcileRoomChat(messages);
@@ -205,6 +250,18 @@ export class StmpClient {
     };
     assertCurrent();
     return { roomId, hash, assertCurrent };
+  }
+
+  async refreshApi(assertCurrent, storyHash) {
+    const member = this.snapshot?.members.find((item) => item.memberId === this.memberId);
+    if (!member?.api.optIn) return;
+    const ctx = this.adapter.getContext();
+    const connected = Boolean(ctx && ctx.onlineStatus !== 'no_connection');
+    const api = this.adapter.readApiCapability(connected);
+    api.optIn = true;
+    if (connected) api.contextHash = storyHash ?? (await this.adapter.readStoryContext()).contextHash;
+    assertCurrent();
+    this.send('member.update', { api });
   }
 
   async readStoryBundle() {
@@ -277,16 +334,27 @@ export class StmpClient {
       this.roomId = msg.roomId;
       this.memberId = payload.memberId;
       this.sessionToken = payload.sessionToken ?? this.sessionToken;
-      this.persistSession();
       this.snapshot = payload.snapshot;
+      this.persistSession({ rememberRoom: false });
       this.syncing = true;
       this.notify();
       if (payload.historyThroughSeq) this.snapshot.messages = await this.loadHistory(payload.historyThroughSeq);
+      const restoredRoomAvatar = this.savedRoomAvatar;
       await this.syncChat(true);
       this.persistSession();
       this.lastAckSeq = this.snapshot.seq;
-      this.syncing = false;
       this.reconnectDelay = 1000;
+      if (restoredRoomAvatar) {
+        const { sessionVersion } = this;
+        try {
+          await this.refreshApi(() => {
+            if (this.sessionVersion !== sessionVersion) throw new Error('房间连接已变化');
+          });
+        } catch (error) {
+          if (this.sessionVersion === sessionVersion) this.notify({ error: error.message });
+        }
+      }
+      this.syncing = false;
       this.notify();
       return;
     }
@@ -314,6 +382,7 @@ export class StmpClient {
       if (seq !== this.lastAckSeq + 1) return this.requestSnapshot();
       await this.applyEvent(msg);
       this.lastAckSeq = seq;
+      if (type === 'ooc.message') return this.notify({ oocMessage: payload.message });
     }
     this.notify();
   }
@@ -341,6 +410,7 @@ export class StmpClient {
       if (this.memberId === snapshot.hostMemberId) this.requestSnapshot();
     }
     if (type === 'room.locked') snapshot.locked = payload.locked;
+    if (type === 'room.parked') snapshot.parked = payload.parked;
     if (type === 'host.disconnect_warning') snapshot.hostGraceDeadlineAt = payload.graceDeadlineAt;
     if (type === 'ooc.message') snapshot.oocMessages = [...snapshot.oocMessages, payload.message].slice(-200);
     if (type === 'turn.committed') {
@@ -415,6 +485,7 @@ export class StmpClient {
       if (queued && this.connected && !this.syncing && this.snapshot?.round.generationId === queued.generationId) {
         void this.executeAssignedGeneration(queued);
       }
+      this.notify();
     }
   }
 
@@ -423,7 +494,9 @@ export class StmpClient {
     this.adapter.cancelGeneration();
   }
 
-  async leaveLocal(reason) {
+  async leaveLocal(reason, { forgetSaved = true } = {}) {
+    if (this.leaving) return;
+    this.leaving = true;
     this.sessionVersion += 1;
     this.cancelGeneration();
     clearTimeout(this.reconnectTimer);
@@ -431,11 +504,15 @@ export class StmpClient {
     this.ws = null;
     ws?.close();
     for (const request of this.pending.values()) request.reject(new Error('已经离开联机房间'));
+    if (forgetSaved && this.sessionToken && this.savedRoom()?.token === this.sessionToken) {
+      try { this.root.localStorage?.removeItem(this.savedRoomKey()); } catch { /* Local storage can be unavailable. */ }
+    }
     this.connected = false;
     this.syncing = false;
     this.roomId = null;
     this.memberId = null;
     this.sessionToken = null;
+    this.savedRoomAvatar = null;
     this.snapshot = null;
     this.lastAckSeq = 0;
     this.lastPrompt = null;
@@ -444,6 +521,11 @@ export class StmpClient {
     this.queuedGeneration = null;
     this.persistSession();
     this.notify({ error: reason });
-    await this.adapter.closeRoomChat();
+    try {
+      await this.adapter.closeRoomChat();
+    } finally {
+      this.leaving = false;
+      this.notify();
+    }
   }
 }
