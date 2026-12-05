@@ -367,6 +367,14 @@ function mountPanel() {
   const oocOverlay = mountOocOverlay(doc);
 
   const { parent, trigger } = stmpClient.adapter.getRoomPanelMenu();
+  const openPanel = (focusBack) => (event) => {
+    event.preventDefault();
+    render();
+    container.showModal();
+    oocOverlay.raise();
+    lastOpenTrigger = focusBack;
+  };
+  let lastOpenTrigger = trigger;
   const entry = doc.createElement('a');
   entry.id = 'stmp-open-panel';
   entry.href = '#stmp-root';
@@ -375,13 +383,22 @@ function mountPanel() {
   entry.innerHTML = '<i class="fa-solid fa-people-group" aria-hidden="true"></i><span>多人联机</span>';
   entry.className = trigger ? 'stmp-wand-entry' : 'menu_button';
   parent.appendChild(entry);
-  entry.addEventListener('click', (event) => {
-    event.preventDefault();
-    render();
-    container.showModal();
-    oocOverlay.raise();
-  });
-  container.addEventListener('close', () => (trigger ?? entry).focus({ preventScroll: true }));
+  entry.addEventListener('click', openPanel(trigger ?? entry));
+
+  const topHolder = doc.getElementById('top-settings-holder');
+  if (topHolder && !doc.getElementById('stmp-top-drawer')) {
+    const topDrawer = doc.createElement('div');
+    topDrawer.id = 'stmp-top-drawer';
+    topDrawer.className = 'drawer';
+    topDrawer.innerHTML = '<div class="drawer-toggle"><div id="stmp-top-open" class="drawer-icon fa-solid fa-people-group fa-fw closedIcon interactable" title="多人联机" tabindex="0" role="button" aria-label="多人联机" aria-haspopup="dialog" aria-controls="stmp-root"></div></div>';
+    topHolder.appendChild(topDrawer);
+    const topBtn = topDrawer.querySelector('#stmp-top-open');
+    topBtn.addEventListener('click', openPanel(topBtn));
+    topBtn.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' || event.key === ' ') openPanel(topBtn)(event);
+    });
+  }
+  container.addEventListener('close', () => (lastOpenTrigger ?? entry).focus({ preventScroll: true }));
 
   const $ = (name) => doc.getElementById('stmp-' + name);
   const setText = (id, value) => {
@@ -825,7 +842,12 @@ function mountPanel() {
       const assets = await loadBuiltInScenario(scenario.id);
       await stmpClient.adapter.installBuiltInScenario(assets, assertNoRoom);
     }
-    stmpClient.adapter.assertChatAvailable();
+    try {
+      stmpClient.adapter.assertChatAvailable();
+    } catch (error) {
+      if (create && !archive && !scenario) throw new Error('请先在上方选择一个内置剧本，或先打开叙事角色的普通单人聊天');
+      throw error;
+    }
     const name = $('display-name').value.trim() || (create ? '房主' : '玩家');
     if (!create) readInvite();
     await stmpClient.connect(roomEndpoint($('ws-url').value).href);
