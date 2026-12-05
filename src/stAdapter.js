@@ -324,15 +324,62 @@ export class STAdapter {
   async openRoomChat(roomId) {
     if (!/^room_[a-f0-9]{12}$/.test(roomId)) throw new Error('房间标识无效');
     const ctx = this.assertChatAvailable();
-    const avatar = ctx.characters?.[ctx.characterId]?.avatar;
+    const character = ctx.characters?.[ctx.characterId];
+    const avatar = character?.avatar;
+    const initialGreeting = character?.first_mes || character?.data?.first_mes;
     const name = `STMP-${roomId}`;
     if (!avatar || (this.roomChat && this.roomChat.avatar !== avatar)) {
       throw new Error('请切回加入房间时选择的叙事角色');
     }
     if (!this.roomChat && !this.previousChat && ctx.chatId !== name) this.previousChat = { avatar, name: ctx.chatId };
-    this.roomChat = { avatar, name };
-    if (ctx.chatId !== name) await ctx.openCharacterChat(name);
-    if (!this.isRoomChatCurrent()) throw new Error('无法打开联机专用聊天');
+    const roomChat = { avatar, name };
+    this.roomChat = roomChat;
+    const events = ctx.eventTypes ?? ctx.event_types;
+    const { eventSource } = ctx;
+    const isCurrent = () => this.roomChat === roomChat && this.isRoomChatCurrentFor(roomChat);
+    const seedGreeting = () => {
+      if (!isCurrent()) return false;
+      const current = this.getContext();
+      if (current.chat.length !== 0) return false;
+      const selected = current.characters[current.characterId];
+      const greeting = selected.first_mes || selected.data?.first_mes || initialGreeting;
+      if (typeof greeting !== 'string' || !greeting.trim()) return false;
+      const message = {
+        name: current.name2 || selected.name || selected.data?.name,
+        is_user: false,
+        is_system: false,
+        send_date: new Date().toISOString(),
+        mes: greeting,
+        extra: {},
+      };
+      current.chat.push(message);
+      current.addOneMessage?.(message, { forceId: 0, showSwipes: false });
+      return true;
+    };
+    let inserted = false;
+    if (ctx.chatId !== name) {
+      // MVU reads message 0 during CHAT_CHANGED, before openCharacterChat returns.
+      const seedBeforeListeners = (chatId) => {
+        if (chatId === name && seedGreeting()) inserted = true;
+      };
+      const canObserve = events?.CHAT_CHANGED && eventSource?.makeFirst && eventSource?.removeListener;
+      if (canObserve) eventSource.makeFirst(events.CHAT_CHANGED, seedBeforeListeners);
+      try {
+        await ctx.openCharacterChat(name);
+      } finally {
+        if (canObserve) eventSource.removeListener(events.CHAT_CHANGED, seedBeforeListeners);
+      }
+    }
+    if (!isCurrent()) throw new Error('无法打开联机专用聊天');
+    if (seedGreeting()) {
+      inserted = true;
+      // Hosts without the early hook still need the native first-message notifications.
+      if (events?.CHAT_CHANGED) await eventSource?.emit(events.CHAT_CHANGED, name);
+      if (isCurrent() && events?.MESSAGE_RECEIVED) await eventSource?.emit(events.MESSAGE_RECEIVED, 0, 'first_message');
+      if (isCurrent() && events?.CHARACTER_MESSAGE_RENDERED) await eventSource?.emit(events.CHARACTER_MESSAGE_RENDERED, 0, 'first_message');
+    }
+    if (!isCurrent()) throw new Error('无法打开联机专用聊天');
+    if (inserted) await this.getContext().saveChat?.();
     this.guardSlashCommands();
   }
 
