@@ -1,0 +1,86 @@
+{
+  "entries": {
+    "0": {
+      "uid": 0,
+      "key": [],
+      "keysecondary": [],
+      "comment": "【常驻】南湾豪门生态与高自由度事件池",
+      "content": "【开放舞台规则】\n1. 纯现代都市，无超自然元素。金钱、人脉、舆论、秘密、情感与个人魅力都是武器。\n2. 沈老爷子（沈振海）其实身体并无大碍，正通过大管家周伯和律师苏明远暗中观察众人：他不仅看重商业手腕，也在意谁能在利益漩涡里守住底线、或者展现足够魄力。\n3. 可随时按玩家动向自然抛出的事件种子：\n   - 匿名财经八卦号「南湾耳目」每隔一段时间爆料一条庄园内的绯闻或商业密闻。\n   - 集团新能源项目爆出竞标黑马，急需人脉或资金破局。\n   - 娱乐传媒板块举办慈善红毯晚会，明星、资本与狗仔齐聚。\n   - 老爷子书房传出「隐藏遗嘱/原始股权协议」的传闻，但真假难辨。\n\n【大团互动提示】\n鼓励玩家自由结盟、拆台、做局或纯享豪门度假。任何玩家都可以随时发起派对、商业谈判、匿名爆料或私下约谈，主持人顺势配合并制造意想不到的有趣连锁反应。",
+      "constant": true,
+      "selective": false,
+      "order": 100,
+      "position": 0,
+      "disable": false,
+      "probability": 100,
+      "useProbability": true
+    },
+    "1": {
+      "uid": 1,
+      "key": ["庄园", "宴会厅", "露台", "周伯", "管家", "苏明远", "律师", "书房"],
+      "keysecondary": [],
+      "comment": "场景：云顶庄园",
+      "content": "【云顶庄园】\n依山傍海的现代极简豪宅群，含主宴会厅、观海露台、恒温泳池、地下酒窖与戒备森严的二楼书房。\n- 大管家周伯：服务沈家三十年的笑面老狐狸，对所有宾客礼貌周全，但庄园里风吹草动都逃不过他的眼睛。讨好他能得知不少豪门旧事。\n- 首席律师苏明远：手握集团信托与董事会规则解释权，绝对理性，只在规则框架内回应咨询。",
+      "constant": false,
+      "selective": false,
+      "order": 95,
+      "position": 0,
+      "disable": false,
+      "probability": 100,
+      "useProbability": true
+    },
+    "2": {
+      "uid": 2,
+      "key": ["游艇", "码头", "海滨", "派对", "晟海号", "海边"],
+      "keysecondary": [],
+      "comment": "场景：滨海游艇码头",
+      "content": "【滨海游艇码头】\n私密性极高的深水码头，停泊着三层豪华游艇「晟海号」与数艘快艇。远离庄园佣人与监控，极适合举办狂欢派对、海钓放松、秘密签约或两人/小团体私聊。夜色下海风温柔，也常成为狗仔蹲守长焦镜头的热门地段。",
+      "constant": false,
+      "selective": false,
+      "order": 95,
+      "position": 0,
+      "disable": false,
+      "probability": 100,
+      "useProbability": true
+    },
+    "3": {
+      "uid": 3,
+      "key": ["CBD", "总部", "公司", "集团", "财务", "董事会", "竞标", "项目"],
+      "keysecondary": [],
+      "comment": "场景：滨海 CBD 集团总部",
+      "content": "【滨海 CBD 集团总部】\n晟海大厦 68 层摩天楼，写字楼精英云集。三大核心板块正暗中角力：\n- 滨海文旅：现金流稳定，但正面临拆迁与环保舆论压力；\n- 新能源研发：高风险高回报，掌握核心电池专利但资金缺口巨大；\n- 娱乐传媒：流量与话题制造机，能直接左右全城舆论风向与热搜榜单。\n在此处可以拉拢高管、查阅公开与半公开财报、参与商业竞标或策划公关战。",
+      "constant": false,
+      "selective": false,
+      "order": 95,
+      "position": 0,
+      "disable": false,
+      "probability": 100,
+      "useProbability": true
+    },
+    "4": {
+      "uid": 4,
+      "key": ["会所", "酒吧", "蓝调", "狗仔", "八卦", "情报", "媒体"],
+      "keysecondary": [],
+      "comment": "场景：蓝调私人会所与酒吧街",
+      "content": "【蓝调私人会所与酒吧街】\n南湾夜生活核心，会员制隐秘卡座与喧闹酒吧街相连。\n- 娱乐八卦主编林七：运营着爆款账号「南湾耳目」，只要给钱或拿更劲爆的料置换，她能帮你把对手送上热搜，也能帮你压下黑料。\n- 资本掮客与对手财团代表常在此出没，随时欢迎想「吃里扒外」或引入外部资本的玩家来谈合作。",
+      "constant": false,
+      "selective": false,
+      "order": 95,
+      "position": 0,
+      "disable": false,
+      "probability": 100,
+      "useProbability": true
+    },
+    "5": {
+      "uid": 5,
+      "key": [],
+      "keysecondary": [],
+      "comment": "[InitVar] 云顶公馆可选MVU变量",
+      "content": "days_remaining: 30\nstock_price_index: 100\npublic_reputation: 60\nboard_support: 20",
+      "constant": false,
+      "selective": false,
+      "order": 100,
+      "position": 0,
+      "disable": true
+    }
+  }
+}
