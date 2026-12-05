@@ -150,20 +150,13 @@ function mountPanel() {
             </div>
             <div class="stmp-card stmp-section">
               <label class="stmp-field">房间名称<input class="stmp-input" id="stmp-room-name" maxlength="80" value="联机冒险房间"></label>
+              <label class="stmp-field">选择剧本<select class="stmp-input" id="stmp-builtin-scenario" aria-describedby="stmp-builtin-summary"></select></label>
+              <div class="stmp-status-bar" id="stmp-builtin-summary" hidden></div>
               <button type="button" class="stmp-btn" id="stmp-create-btn">
                 <i class="fa-solid fa-plus" aria-hidden="true"></i> 创建房间
               </button>
             </div>
           </div>
-          <details class="stmp-fold">
-            <summary><i class="fa-solid fa-book-open" aria-hidden="true"></i> 内置剧本</summary>
-            <div class="stmp-fold-body stmp-section">
-              <label class="stmp-field">剧本<select class="stmp-input" id="stmp-builtin-scenario" aria-describedby="stmp-builtin-summary"></select></label>
-              <div class="stmp-status-bar" id="stmp-builtin-summary"></div>
-              <div class="stmp-row"><button type="button" class="stmp-btn" id="stmp-builtin-import">导入并打开</button></div>
-              <div class="stmp-status-bar" id="stmp-builtin-status" role="status" hidden></div>
-            </div>
-          </details>
           <details class="stmp-fold">
             <summary><i class="fa-solid fa-box-archive" aria-hidden="true"></i> 从存档开房</summary>
             <div class="stmp-fold-body stmp-section">
@@ -408,16 +401,17 @@ function mountPanel() {
   };
   const currentBuiltIn = () => builtInScenarios.find(({ id }) => id === $('builtin-scenario').value);
   const showBuiltInSummary = () => {
-    setText('builtin-summary', currentBuiltIn()?.summary ?? '');
-    $('builtin-status').hidden = true;
+    const summary = currentBuiltIn()?.summary ?? '';
+    setText('builtin-summary', summary);
+    $('builtin-summary').hidden = !summary;
   };
-  updateSelect($('builtin-scenario'), builtInScenarios.map(({ id, title }) => [id, title]));
+  updateSelect($('builtin-scenario'), [['', '使用当前已打开的角色卡'], ...builtInScenarios.map(({ id, title }) => [id, title])]);
   showBuiltInSummary();
 
   let roomEntryBusy = false;
   const updateRoomEntryControls = () => {
     const disabled = roomEntryBusy || stmpClient.syncing || stmpClient.leaving;
-    for (const id of ['create-btn', 'join-btn', 'import-btn', 'return-room', 'builtin-import', 'builtin-scenario']) {
+    for (const id of ['create-btn', 'join-btn', 'import-btn', 'return-room', 'builtin-scenario']) {
       $(id).disabled = disabled;
     }
   };
@@ -826,6 +820,11 @@ function mountPanel() {
     $('invite-input').value = parts[2].toUpperCase();
   };
   const enter = (create, archive) => withRoomEntry(async () => {
+    const scenario = create && !archive ? currentBuiltIn() : undefined;
+    if (scenario) {
+      const assets = await loadBuiltInScenario(scenario.id);
+      await stmpClient.adapter.installBuiltInScenario(assets, assertNoRoom);
+    }
     stmpClient.adapter.assertChatAvailable();
     const name = $('display-name').value.trim() || (create ? '房主' : '玩家');
     if (!create) readInvite();
@@ -837,8 +836,12 @@ function mountPanel() {
       api: { optIn: false },
       capabilities: stmpClient.adapter.detectCapabilities(),
     };
+    const rawRoomName = $('room-name').value.trim();
+    const roomName = (scenario && (!rawRoomName || rawRoomName === '联机冒险房间'))
+      ? scenario.title
+      : rawRoomName || '联机冒险房间';
     const options = create
-      ? { ...common, roomName: $('room-name').value.trim() || '联机冒险房间', archive }
+      ? { ...common, roomName, archive }
       : { ...common, inviteCode: $('invite-input').value.trim() };
     if (archive) await stmpClient.importArchive(options);
     else await stmpClient.request(create ? 'room.create' : 'room.join', options, 'room.joined');
@@ -873,20 +876,6 @@ function mountPanel() {
   bind('invite-input', readInvite, 'change');
   bind('return-room', () => withRoomEntry(() => stmpClient.restore(true)));
   bind('builtin-scenario', showBuiltInSummary, 'change');
-  bind('builtin-import', () => withRoomEntry(async () => {
-    const scenario = currentBuiltIn();
-    if (!scenario) throw new Error('请选择内置剧本');
-    $('builtin-status').hidden = false;
-    setText('builtin-status', '正在导入并打开剧本…');
-    try {
-      const assets = await loadBuiltInScenario(scenario.id);
-      await stmpClient.adapter.installBuiltInScenario(assets, assertNoRoom);
-      setText('builtin-status', `已打开《${scenario.title}》。建房后可在准备室发布剧情包。`);
-    } catch (error) {
-      $('builtin-status').hidden = true;
-      throw error;
-    }
-  }));
   bind('copy-invite', async () => {
     const address = $('invite-address-field').hidden ? '' : $('invite-address').value.trim();
     const url = roomEndpoint(address || stmpClient.url);
