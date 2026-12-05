@@ -227,7 +227,10 @@ function mountPanel() {
           </details>
           <details class="stmp-fold" id="stmp-dm">
             <summary><i class="fa-solid fa-terminal" aria-hidden="true"></i> 生成诊断</summary>
-            <div class="stmp-fold-body"><pre class="stmp-log" id="stmp-dm-log"></pre></div>
+            <div class="stmp-fold-body">
+              <pre class="stmp-log" id="stmp-dm-timing"></pre>
+              <pre class="stmp-log" id="stmp-dm-log"></pre>
+            </div>
           </details>
         </div>
         <div class="stmp-footer">
@@ -317,6 +320,8 @@ function mountPanel() {
   let storyPreview;
   let storyBusy = false;
   let storyImporting = false;
+  let observedPhase;
+  let phaseObservedAt;
   const actionIssue = () => {
     if (!stmpClient.snapshot || !stmpClient.adapter.isRoomChatCurrent()) return '请切回联机聊天';
     if (!stmpClient.connected) return '连接中断，草稿已保留';
@@ -418,7 +423,22 @@ function mountPanel() {
     const executor = snap.members.find((member) => member.memberId === executorId);
     const deadline = snap.hostGraceDeadlineAt ?? round.deadlineAt;
     const seconds = deadline ? Math.max(0, Math.ceil((deadline - Date.now()) / 1000)) : null;
+    const now = performance.now();
+    const phaseKey = `${snap.roomId}/${round.roundId}/${round.state}/${round.generationId ?? ''}`;
+    if (observedPhase !== phaseKey) {
+      observedPhase = phaseKey;
+      phaseObservedAt = now;
+    }
+    const elapsed = Math.floor((now - phaseObservedAt) / 1000);
+    const { generationTiming, turnSyncTiming } = stmpClient;
+    const applyingTurn = turnSyncTiming && turnSyncTiming.elapsedMs === undefined &&
+      turnSyncTiming.generationId === round.generationId;
     const connection = !stmpClient.connected ? '重连中' : stmpClient.syncing ? '正在同步' : '已连接';
+    let time = '';
+    if (seconds !== null) time = `${snap.hostGraceDeadlineAt ? '房主重连' : '剩余'} ${seconds} 秒`;
+    else if (connection === '已连接' && applyingTurn) time = `同步剧情已用 ${Math.floor((now - turnSyncTiming.startedAt) / 1000)} 秒`;
+    else if (connection === '已连接' && round.state === 'GENERATING') time = `等待生成 ${elapsed} 秒`;
+    else if (connection === '已连接' && round.state === 'COLLECTING') time = `等待提交 ${elapsed} 秒`;
     const total = round.eligibleMemberIds.length;
     $('connection').dataset.online = String(connection === '已连接');
     $('phase').dataset.phase = round.state;
@@ -426,7 +446,7 @@ function mountPanel() {
     $('invite').hidden = !snap.inviteCode;
     $('room-progress').max = Math.max(1, total);
     $('room-progress').value = ready;
-    $('room-time').hidden = seconds === null;
+    $('room-time').hidden = !time;
     const api = [apiLabels[snap.config.apiMode], executor?.displayName, executor?.api.providerLabel, executor?.api.modelLabel];
     setText('room-title', snap.name);
     setText('connection', connection);
@@ -434,9 +454,22 @@ function mountPanel() {
     setText('invite-code', snap.inviteCode ?? '');
     setText('room-round', `第 ${round.roundId} 轮`);
     setText('room-ready', `${ready}/${total} 已准备`);
-    setText('room-time', seconds === null ? '' : `${snap.hostGraceDeadlineAt ? '房主重连' : '剩余'} ${seconds} 秒`);
+    setText('room-time', time);
     setText('room-api', api.filter(Boolean).join(' · '));
     setText('room-error', round.lastError ?? '');
+    const timingLines = [];
+    if (generationTiming) {
+      timingLines.push(`第 ${generationTiming.roundId} 轮 · 本机生成`);
+      for (const stage of generationTiming.stages) {
+        const duration = stage.elapsedMs ?? (now - stage.startedAt);
+        timingLines.push(`${stage.label} ${(duration / 1000).toFixed(2)} 秒${stage.elapsedMs === undefined ? '（进行中）' : ''}`);
+      }
+    }
+    if (turnSyncTiming) {
+      const duration = turnSyncTiming.elapsedMs ?? (now - turnSyncTiming.startedAt);
+      timingLines.push(`第 ${turnSyncTiming.roundId} 轮 · 本机同步 ${(duration / 1000).toFixed(2)} 秒${turnSyncTiming.elapsedMs === undefined ? '（进行中）' : ''}`);
+    }
+    setText('dm-timing', timingLines.join('\n'));
   };
   const renderPlayers = (snap) => {
     const sceneName = (id) => snap.scenes.find((scene) => scene.sceneId === id)?.name ?? id;
@@ -534,8 +567,10 @@ function mountPanel() {
       $('grace').value = snap.config.hostGraceSec;
       if (snap.config.assignedExecutorId) $('target-member').value = snap.config.assignedExecutorId;
     }
-    $('dm').hidden = !host && round.executorMemberId !== stmpClient.memberId;
-    $('dm-log').textContent = [round.state, round.lastError, stmpClient.lastPrompt, snap.messages.at(-1)?.content].filter(Boolean).join('\n\n');
+    const canSeeGenerationLog = host || round.executorMemberId === stmpClient.memberId;
+    $('dm').hidden = !canSeeGenerationLog && !stmpClient.generationTiming && !stmpClient.turnSyncTiming;
+    setText('dm-log', canSeeGenerationLog
+      ? [round.state, round.lastError, stmpClient.lastPrompt, snap.messages.at(-1)?.content].filter(Boolean).join('\n\n') : '');
     renderCountdown();
   };
 

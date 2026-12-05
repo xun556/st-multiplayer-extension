@@ -104,12 +104,11 @@ export class STAdapter {
     const boundBook = fields.extensions?.world;
     const bookNames = new Set([boundBook, ...characterBooks, ...(worldInfo.globalSelect ?? []), ctx.chatMetadata?.world_info,
       ctx.powerUserSettings?.persona_description_lorebook].filter(Boolean));
-    const books = new Map();
-    for (const name of bookNames) {
+    const books = new Map(await Promise.all([...bookNames].map(async (name) => {
       const book = await ctx.loadWorldInfo(name);
       if (!book && !allowMissingBooks) throw new Error(`叙事配置缺少世界书：${name}`);
-      books.set(name, book);
-    }
+      return [name, book];
+    })));
     const regex = enabledRegex(getRegexScripts({ allowedOnly: true }));
     const card = readStoryCard(character);
     const characterName = (fields.name ?? ctx.name2).slice(0, 120);
@@ -520,13 +519,14 @@ export class STAdapter {
   /**
    * 由被授权的执行者调用 ST 原生生成管线
    */
-  async runAuthorizedGeneration({ generationId, roundId, revision, combinedUserPrompt, latestVariables, config, signal }) {
+  async runAuthorizedGeneration({ generationId, roundId, revision, combinedUserPrompt, latestVariables, config, signal, onStage }) {
     signal?.throwIfAborted();
     const ctx = this.getContext();
     if (!this.isRoomChatCurrent() || typeof ctx?.generate !== 'function' || ctx.onlineStatus === 'no_connection') {
       throw new Error('请打开联机专用聊天并确认 SillyTavern 已连接本地 API');
     }
     if (this.authorizedGenerationId) throw new Error('本地已有生成任务');
+    onStage?.('校验剧情配置');
     const localStory = await this.readStoryContext();
     if (!config?.storyConfig?.contextHash || localStory.contextHash !== config.storyConfig.contextHash) {
       const differing = Object.keys(storyParts).filter((key) => config?.storyConfig?.contextHashes?.[key] !== localStory.contextHashes[key]);
@@ -534,6 +534,7 @@ export class STAdapter {
     }
     const variableMode = latestVariables?.mvuMode ?? config.storyConfig.mvuMode ?? 'none';
     const mvu = variableMode === 'none' ? undefined : this.root.Mvu;
+    if (mvu) onStage?.('准备 MVU 变量');
     if (variableMode !== 'none' && !mvu?.parseMessage) throw new Error('本地未加载房间所需的 MVU 解析接口');
     if (latestVariables && !mvu?.parseMessage) throw new Error('本地未加载房间所需的 MVU 解析接口');
     const pickMvuData = (data) => Object.fromEntries(['stat_data', 'initialized_lorebooks', 'display_data', 'delta_data', 'schema']
@@ -559,6 +560,7 @@ export class STAdapter {
     this.authorizedGenerationId = generationId;
     this.allowInterceptor = true;
     try {
+      onStage?.('ST 原生生成（含 API）');
       // ST 1.19.1 creates a fresh native controller when no external signal is passed.
       const result = await ctx.generate('quiet', { automatic_trigger: true });
       const rawText = typeof result === 'string' || result instanceof String ? String(result) : '';
@@ -567,6 +569,7 @@ export class STAdapter {
       }
       let variables;
       if (mvu?.parseMessage && mvuData) {
+        onStage?.('解析 MVU 变量');
         const input = JSON.parse(JSON.stringify(mvuData));
         const data = pickMvuData(await mvu.parseMessage(rawText, input) ?? input);
         if (!data?.stat_data) throw new Error('MVU 解析未返回可提交的状态');
