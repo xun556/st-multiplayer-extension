@@ -7,7 +7,7 @@
 ## 安装
 
 1. 安装 Node.js 24 和 pnpm 12。在项目根目录运行 `pnpm install --frozen-lockfile` 与 `pnpm build`。
-2. 每名玩家可以在 SillyTavern 的扩展管理中通过 Git 地址 `https://github.com/xun556/st-multiplayer-extension` 安装，之后通过扩展管理更新。手动安装时，将 `packages/extension/dist` 的文件或已有的 `dist/st-multiplayer-0.1.1.zip` 解压内容放到各自 SillyTavern 用户数据下的 `default-user/extensions/st-multiplayer/`。使用多个 ST 用户时，把 `default-user` 换成目标用户目录。确认扩展目录直属 `manifest.json` 和 `style.css`，以及 `src/index.js`。
+2. 每名玩家可以在 SillyTavern 的扩展管理中通过 Git 地址 `https://github.com/xun556/st-multiplayer-extension` 安装，之后通过扩展管理更新。手动安装时，将 `packages/extension/dist` 的文件放到各自 SillyTavern 用户数据下的 `default-user/extensions/st-multiplayer/`，也可从扩展仓库的 `v0.1.2` 标签下载 ZIP，解压后复制其中的扩展文件。使用多个 ST 用户时，把 `default-user` 换成目标用户目录。确认扩展目录直属 `manifest.json` 和 `style.css`，以及 `src/index.js`。
 3. 刷新 ST，点击输入框左侧的魔法棒，在菜单中打开「多人联机」。所有准备提供 API 的玩家先在自己的 ST 配好 API，并打开相同版本的叙事角色卡、世界书、生成预设和生成正则。切换 API 后如有配置变化，重新勾选授权。安装目标插件或卡内脚本时只使用自己确认过的来源。
 
 ## 局域网
@@ -32,6 +32,7 @@
 - 在联机聊天的 ST 原生输入框写行动，点发送即可提交。启用 ST 的 Enter 发送设置后，按 Enter 也可以提交，Shift+Enter 换行。普通玩家未连接本地模型也能点发送。输入框上方可查看回合进度、跳过或撤回，提交的行动锁定前可以重新发送更新。
 - 输入框上方会按玩家显示本轮已提交的行动和跳过状态。重新提交会更新预览，撤回会移除该条。草稿只保存在当前页面的输入框中。回合结算后，可以在聊天楼层按玩家名查看行动。
 - 房主可以跳过未准备成员、暂停、取消生成、重试或退回收集。
+- 房间面板显示等待提交、等待生成或本机同步的时长，从当前页面收到相应状态开始计时。若经常等玩家，房主可在「房主控制」设置收集限时，到时自动跳过未提交成员。若经常等生成，请让生成执行者打开「生成诊断」，查看剧情校验、ST 原生生成（含 API）、MVU（启用时）、提交结果和本机同步的分段耗时。
 - 「房主控制」可在回合边界切换房主、指定玩家或轮换 API。承担者须自行授权。房主可以创建、重命名和合并场景，玩家可申请移动。需要为房主切换自己的 API 连接时，先在 ST 中重连目标模型，再发布更新的房间配置。
 - 「场景历史」可以公开查看公共剧情和各场景的正文。面板识别 `<content>…</content>` 和 JSON 的 `content` 字符串。普通纯文本回复直接显示。
 - 每个房间对应名为 `STMP-room_…` 的专用聊天。退出会回到原聊天。房主退出会解散房间，继续游戏前可先转移房主。

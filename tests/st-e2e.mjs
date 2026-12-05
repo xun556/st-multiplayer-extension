@@ -256,6 +256,7 @@ try {
   await hostInput.press('Enter');
   await host.getByRole('status').filter({ hasText: '行动已提交' }).waitFor();
   assert.equal(requests.length, 0, 'the room waits for the other player');
+  assert.match(await host.locator('#stmp-room-time').textContent(), /等待提交 \d+ 秒/);
   await submit(guest, '我敲三下门。', 'tap');
   await Promise.all(pages.map((page) => waitTurn(page, 2)));
   assert.equal(requests.length, 1);
@@ -264,7 +265,11 @@ try {
   assert.ok(JSON.stringify(requests[0].body.messages).includes('我敲三下门。'));
   assert.ok(JSON.stringify(requests[0].body.messages).includes('厚玻璃门'));
   assert.ok(JSON.stringify(requests[0].body.messages).includes('临海的旧站'));
+  const firstTiming = await host.locator('#stmp-dm-timing').textContent();
+  assert.match(firstTiming, /第 1 轮 · 本机生成[\s\S]*校验剧情配置[\s\S]*ST 原生生成（含 API）[\s\S]*提交生成结果/);
+  if (requireMvu) assert.match(firstTiming, /解析 MVU 变量/);
   for (const page of pages) {
+    assert.match(await page.locator('#stmp-dm-timing').textContent(), /第 1 轮 · 本机同步 \d+\.\d+ 秒/);
     assert.equal(await page.evaluate(() => globalThis.SillyTavern.getContext().chat.filter((message) => message.extra?.stmp).length), 2);
     const committedActions = page.locator('#chat .mes_text').filter({ hasText: '我在车站拿起地图。' });
     assert.match(await committedActions.textContent(), /测试房主[\s\S]*我对照站台指示。/);
@@ -339,10 +344,13 @@ try {
   await submit(host, '我停下脚步。');
   await submit(guest, '我望向出站口。');
   await interruptedRequest;
+  await host.waitForFunction(() => /等待生成 [1-9]\d* 秒/.test(document.querySelector('#stmp-room-time').textContent));
+  assert.match(await guest.locator('#stmp-dm-timing').textContent(), /ST 原生生成（含 API） .*（进行中）/);
   await openPanel(host);
   await click(host, 'cancel');
   await host.locator('#stmp-close-panel').click();
   await guest.waitForFunction(() => globalThis.__stmpTestClient.snapshot.round.state === 'FAILED' && !globalThis.__stmpTestClient.generation);
+  await guest.waitForFunction(() => !document.querySelector('#stmp-dm-timing').textContent.includes('（进行中）'));
   releaseModelResponse?.();
   assert.equal((await state(guest)).messages.length, 6);
   assert.deepEqual(requests.map((request) => request.index), [0, 1, 0, 1]);

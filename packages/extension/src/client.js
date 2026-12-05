@@ -345,7 +345,17 @@ export class StmpClient {
     if (type === 'ooc.message') snapshot.oocMessages = [...snapshot.oocMessages, payload.message].slice(-200);
     if (type === 'turn.committed') {
       if (!this.adapter.isRoomChatCurrent()) throw new Error('请返回联机聊天并重新同步');
-      await this.adapter.applyCommittedTurn(payload);
+      const timing = {
+        roundId: payload.committedRoundId,
+        generationId: payload.generationId,
+        startedAt: performance.now(),
+      };
+      this.turnSyncTiming = timing;
+      try {
+        await this.adapter.applyCommittedTurn(payload);
+      } finally {
+        timing.elapsedMs = performance.now() - timing.startedAt;
+      }
       snapshot.messages.push(payload.userMessage, { ...payload.assistantMessage, variables: payload.variables ?? undefined });
       snapshot.latestVariables = payload.variables;
       snapshot.round = payload.nextRound;
@@ -363,10 +373,22 @@ export class StmpClient {
     const lease = { roundId, generationId, leaseToken };
     const version = this.sessionVersion;
     const stillCurrent = () => this.sessionVersion === version && this.connected && this.snapshot?.round.generationId === generationId;
+    const timing = { roundId, stages: [] };
+    this.generationTiming = timing;
+    const finishStage = (now) => {
+      const stage = timing.stages.at(-1);
+      if (stage) stage.elapsedMs = now - stage.startedAt;
+    };
+    const onStage = (label) => {
+      const now = performance.now();
+      finishStage(now);
+      timing.stages.push({ label, startedAt: now });
+    };
     this.generationAbort = new AbortController();
     this.generation = generationId;
     let heartbeat;
     try {
+      onStage('领取生成任务');
       await this.request('generation.claim', lease, 'generation.claimed');
       if (!stillCurrent() || this.syncing) throw new Error('生成租约已失效');
       const me = this.snapshot.members.find((member) => member.memberId === this.memberId);
@@ -377,12 +399,14 @@ export class StmpClient {
         }
       }, 20_000);
       this.lastPrompt = task.combinedUserPrompt;
-      const result = await this.adapter.runAuthorizedGeneration({ ...task, signal: this.generationAbort.signal });
+      const result = await this.adapter.runAuthorizedGeneration({ ...task, signal: this.generationAbort.signal, onStage });
       if (!stillCurrent()) return;
+      onStage('提交生成结果');
       await this.request('generation.result', { ...lease, revision, fencingToken, ...result }, 'generation.accepted');
     } catch (error) {
       if (stillCurrent()) this.send('generation.fail', { ...lease, reason: String(error.message || '本地生成失败').slice(0, 500) });
     } finally {
+      finishStage(performance.now());
       clearInterval(heartbeat);
       this.generation = null;
       this.generationAbort = null;
@@ -415,6 +439,8 @@ export class StmpClient {
     this.snapshot = null;
     this.lastAckSeq = 0;
     this.lastPrompt = null;
+    this.generationTiming = null;
+    this.turnSyncTiming = null;
     this.queuedGeneration = null;
     this.persistSession();
     this.notify({ error: reason });
