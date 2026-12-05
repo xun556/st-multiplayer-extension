@@ -4,6 +4,7 @@
  */
 const storyParts = { card: '角色卡', lore: '世界书', regex: '生成正则', preset: '生成预设' };
 const cardFields = ['name', 'description', 'personality', 'scenario', 'first_mes', 'mes_example', 'system_prompt', 'post_history_instructions'];
+const cardMetadata = { creator: '', creator_notes: '', character_version: '', alternate_greetings: [], tags: [] };
 const regexFields = ['findRegex', 'replaceString', 'trimStrings', 'placement', 'runOnEdit', 'substituteRegex', 'minDepth', 'maxDepth', 'promptOnly'];
 const presetFields = ['prompts', 'prompt_order', 'names_behavior', 'squash_system_messages', 'continue_prefill', 'send_if_empty',
   'temp_openai', 'top_p_openai', 'freq_pen_openai', 'pres_pen_openai', 'openai_max_tokens', 'openai_max_context'];
@@ -228,25 +229,22 @@ export class STAdapter {
     return name;
   }
 
-  async installStoryCard(ctx, card, world, scripts, hash) {
+  async installStoryCard(ctx, card, world, scripts, hash, metadata = {}) {
     const { depthPrompt, ...fields } = card;
     const marker = await this.hash({ hash, world, regex: regexContext(scripts) });
-    const index = ctx.characters.findIndex((character) => {
-      const extensions = character.data?.extensions;
-      return extensions?.stmp_story_bundle === marker && extensions.world === world;
-    });
-    if (index >= 0) {
-      const existing = ctx.characters[index];
+    for (const [index, existing] of ctx.characters.entries()) {
+      const extensions = existing.data?.extensions;
+      if (extensions?.stmp_story_bundle !== marker || extensions.world !== world) continue;
       if (await this.hash(readStoryCard(existing)) === await this.hash({ fields: pickFields(fields, cardFields), depthPrompt }) &&
-          await this.hash(regexContext(existing.data.extensions.regex_scripts ?? [])) === await this.hash(regexContext(scripts))) return index;
+          await this.hash(regexContext(extensions.regex_scripts ?? [])) === await this.hash(regexContext(scripts))) return index;
     }
 
-    // Native ST 1.19.1 JSON import generates a new character file. Only the projected story fields are included.
+    // Native ST 1.19.1 JSON import generates a new character file.
     const extensions = { world, depth_prompt: depthPrompt, regex_scripts: scripts, stmp_story_bundle: marker };
     const data = new FormData();
     data.append('avatar', new File([JSON.stringify({
       spec: 'chara_card_v2', spec_version: '2.0',
-      data: { creator: '', creator_notes: '', character_version: '', alternate_greetings: [], tags: [], ...fields, extensions },
+      data: { ...cardMetadata, ...metadata, ...fields, extensions },
     })], 'stmp-story.json', { type: 'application/json' }));
     data.append('file_type', 'json');
     const response = await this.root.fetch('/api/characters/import', {
@@ -260,6 +258,28 @@ export class STAdapter {
     const characterId = this.getContext().characters.findIndex((character) => character.avatar === avatar);
     if (characterId < 0) throw new Error('SillyTavern 未返回已导入的角色卡');
     return characterId;
+  }
+
+  async installBuiltInScenario({ card, book }, assertCurrent) {
+    const ctx = this.getContext();
+    if (typeof ctx?.selectCharacterById !== 'function' || typeof ctx.getWorldInfoNames !== 'function') {
+      throw new Error('该 SillyTavern 版本暂不支持导入内置剧本');
+    }
+    const name = card?.data?.extensions?.world;
+    if (card?.spec !== 'chara_card_v2' || !card.data.name || !name || !book?.entries || Array.isArray(book.entries)) {
+      throw new Error('内置剧本资料不完整，请检查扩展文件后重试');
+    }
+    const hash = await this.hash({ card, book });
+    assertCurrent();
+    const world = await this.installStoryBook(ctx, { name, entries: book.entries }, hash);
+    const { fields, depthPrompt } = readStoryCard(card);
+    const metadata = pickFields(card.data, Object.keys(cardMetadata));
+    const characterId = await this.installStoryCard(ctx, { ...fields, depthPrompt }, world, [], hash, metadata);
+    assertCurrent();
+    await ctx.selectCharacterById(characterId, { switchMenu: false });
+    if (String(this.assertChatAvailable().characterId) !== String(characterId)) {
+      throw new Error('SillyTavern 未能打开剧本聊天，请重试');
+    }
   }
 
   async applyStoryPreset(ctx, apply) {

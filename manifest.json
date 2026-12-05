@@ -6,6 +6,6 @@
   "js": "src/index.js",
   "css": "style.css",
   "author": "ST Multiplayer Contributors",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "generate_interceptor": "stmpGenerateInterceptor"
 }
