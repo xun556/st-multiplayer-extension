@@ -9,6 +9,68 @@ describe('STAdapter & P0 Probe', () => {
     expect(adapter.shouldAllowNativeGenerate(true)).toBe(false);
   });
 
+  it.each(['native', 'early hook', 'after open', 'no greeting'])('opens a room with the correct message 0 via %s', async (mode) => {
+    const roomId = 'room_123456789abc';
+    const greeting = '欢迎，{{user}}。';
+    const events = { CHAT_CHANGED: 'changed', MESSAGE_RECEIVED: 'received', CHARACTER_MESSAGE_RENDERED: 'rendered' };
+    const chat: any[] = [];
+    const notifications: any[] = [];
+    const rendered: any[] = [];
+    let saved = 0;
+    let beforeChatChanged: ((id: string) => void) | undefined;
+    const eventSource = {
+      ...(mode !== 'after open' && {
+        makeFirst: (_event: string, listener: (id: string) => void) => { beforeChatChanged = listener; },
+        removeListener: () => { beforeChatChanged = undefined; },
+      }),
+      emit: async (event: string, id: string | number, type?: string) => {
+        if (event === events.CHAT_CHANGED) beforeChatChanged?.(String(id));
+        notifications.push([event, id, type, chat[0]?.mes]);
+      },
+    };
+    const ctx = {
+      chatId: 'ordinary-chat',
+      characterId: 0,
+      characters: [{ avatar: 'fixture.png', name: '主持人', data: { first_mes: mode === 'no greeting' ? '' : greeting } }],
+      chat,
+      eventTypes: events,
+      eventSource,
+      addOneMessage: (message: unknown, options: unknown) => rendered.push([message, options]),
+      saveChat: async () => { saved++; },
+      openCharacterChat: async (name: string) => {
+        ctx.chatId = name;
+        if (mode === 'native') chat.push({ mes: greeting, extra: {} });
+        if (mode === 'early hook') ctx.characters[0].data.first_mes = '';
+        await eventSource.emit(events.CHAT_CHANGED, name);
+        if (chat.length === 1) {
+          await eventSource.emit(events.MESSAGE_RECEIVED, 0, 'first_message');
+          await eventSource.emit(events.CHARACTER_MESSAGE_RENDERED, 0, 'first_message');
+        }
+      },
+    };
+    const adapter = new STAdapter({ SillyTavern: { getContext: () => ({ ...ctx }) } });
+    await adapter.openRoomChat(roomId);
+    await adapter.openRoomChat(roomId);
+
+    expect(beforeChatChanged).toBeUndefined();
+    const inserted = mode === 'early hook' || mode === 'after open';
+    expect(saved).toBe(inserted ? 1 : 0);
+    expect(rendered).toHaveLength(inserted ? 1 : 0);
+    if (mode === 'no greeting') {
+      expect(chat).toEqual([]);
+    } else {
+      expect(chat).toHaveLength(1);
+      expect(chat[0]).toMatchObject({ mes: greeting, extra: {} });
+      if (inserted) {
+        expect(chat[0]).toMatchObject({ name: '主持人', is_user: false, is_system: false });
+        expect(rendered[0][1]).toMatchObject({ forceId: 0 });
+      }
+      expect(notifications.at(mode === 'after open' ? 1 : 0)).toEqual(['changed', `STMP-${roomId}`, undefined, greeting]);
+      expect(notifications.filter(([event]) => event === 'received')).toEqual([['received', 0, 'first_message', greeting]]);
+      expect(await adapter.reconcileRoomChat([])).toBe(false);
+    }
+  });
+
   it('applies committed turn idempotently with stmp marker and MVU variables', async () => {
     const pushed: any[] = [];
     let savedCount = 0;

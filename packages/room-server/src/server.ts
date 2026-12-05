@@ -190,6 +190,10 @@ export class RoomServer {
         if (bundle.card.name !== bundle.storyConfig.characterName || contextHash !== bundle.storyConfig.contextHash) {
           throw new Error('invalid story digest');
         }
+        if (room.round.state !== 'LOBBY' && bundle.storyConfig.contextHashes.preset !==
+            crypto.createHash('sha256').update(JSON.stringify({ format: 'openai', preset: bundle.preset })).digest('hex')) {
+          throw new Error('invalid preset digest');
+        }
       } catch {
         res.writeHead(400, { 'Content-Type': 'application/json' }).end(JSON.stringify({ message: '剧情包格式或配置摘要不正确' }));
         return;
@@ -300,14 +304,12 @@ export class RoomServer {
   }
 
   private broadcast(roomId: string, envelope: ServerEnvelope): void {
+    const { action, memberId, round } = envelope.payload as { action?: string; memberId?: string; round?: { state: string } };
+    const removed = envelope.type === 'member.changed' && (action === 'left' || action === 'kicked') ? memberId : undefined;
     for (const conn of this.connections) {
       if (conn.roomId === roomId) {
         this.sendRaw(conn.ws, envelope);
-      }
-    }
-    if ((envelope.payload as { round?: { state: string } }).round?.state === 'CLOSED') {
-      for (const conn of this.connections) {
-        if (conn.roomId === roomId) this.detach(conn);
+        if (round?.state === 'CLOSED' || conn.memberId === removed) this.detach(conn);
       }
     }
   }
@@ -535,8 +537,7 @@ export class RoomServer {
 
         case 'room.leave': {
           const { roomId, memberId } = this.requireAuth(session);
-          this.broadcast(roomId, this.manager.leaveRoom(roomId, memberId));
-          this.detach(session);
+          this.publish(roomId, this.manager.leaveRoom(roomId, memberId));
           return;
         }
 
@@ -679,10 +680,28 @@ export class RoomServer {
           return;
         }
 
+        case 'room.prepare_generation_switch': {
+          const { roomId, memberId } = this.requireAuth(session);
+          this.broadcast(roomId, this.manager.prepareGenerationSwitch(roomId, memberId));
+          return;
+        }
+
         case 'room.resume_game': {
           const { roomId, memberId } = this.requireAuth(session);
           const ev = this.manager.resumeRoom(roomId, memberId);
           this.broadcast(roomId, ev);
+          return;
+        }
+
+        case 'room.park': {
+          const { roomId, memberId } = this.requireAuth(session);
+          this.broadcast(roomId, this.manager.parkRoom(roomId, memberId));
+          return;
+        }
+
+        case 'room.wake': {
+          const { roomId, memberId } = this.requireAuth(session);
+          this.publish(roomId, this.manager.wakeRoom(roomId, memberId));
           return;
         }
 
@@ -735,13 +754,7 @@ export class RoomServer {
         case 'room.kick': {
           const { roomId, memberId } = this.requireAuth(session);
           const targetId = String(env.payload.memberId ?? '');
-          const ev = this.manager.kickMember(roomId, memberId, targetId);
-          this.broadcast(roomId, ev);
-          for (const conn of this.connections) {
-            if (conn.roomId === roomId && conn.memberId === targetId) {
-              this.detach(conn);
-            }
-          }
+          this.publish(roomId, this.manager.kickMember(roomId, memberId, targetId));
           return;
         }
 

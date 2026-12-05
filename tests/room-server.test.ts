@@ -380,6 +380,58 @@ describe('ST Multiplayer RoomServer & Round State Machine', () => {
     }
   });
 
+  it('keeps a parked room and the same member sessions across a restart', async () => {
+    const directory = mkdtempSync(join(process.cwd(), '.stmp-test-'));
+    const dbPath = join(directory, 'room.db');
+    let roomServer = new RoomServer({ dbPath });
+    try {
+      const { port } = await roomServer.listen();
+      const host = await connectClient(`ws://127.0.0.1:${port}`);
+      const guest = await connectClient(`ws://127.0.0.1:${port}`);
+      host.send('room.create', { displayName: 'Host', persona: { name: 'Host' }, api: { optIn: true } });
+      const created = await host.waitFor((m) => m.type === 'room.joined');
+      guest.send('room.join', { displayName: 'Guest', persona: { name: 'Guest' }, inviteCode: created.payload.snapshot.inviteCode });
+      const joined = await guest.waitFor((m) => m.type === 'room.joined');
+      host.send('room.start');
+      const { payload: { round } } = await host.waitFor((m) => m.type === 'round.changed');
+      host.send('round.submit', { roundId: round.roundId, revision: round.revision, content: 'Saved action' });
+      await host.waitFor((m) => m.type === 'round.accepted');
+      guest.send('room.park');
+      expect((await guest.waitFor((m) => m.type === 'error')).payload.code).toBe('FORBIDDEN');
+      host.send('room.park');
+      const parked = await guest.waitFor((m) => m.type === 'room.parked');
+      expect(parked.payload).toMatchObject({ parked: true, round: { state: 'PAUSED', deadlineAt: null } });
+      expect(roomServer.storage.getSession(joined.payload.sessionToken)?.expiresAt).toBeGreaterThan(Date.now() + 29 * 86_400_000);
+      host.ws.close();
+      await guest.waitFor((m) => m.type === 'member.changed' && m.payload.action === 'disconnected');
+      expect(roomServer.manager.getRoom(created.roomId).hostGraceDeadlineAt).toBeNull();
+
+      await roomServer.close();
+      roomServer = new RoomServer({ dbPath });
+      const restarted = await roomServer.listen();
+      const returningHost = await connectClient(`ws://127.0.0.1:${restarted.port}`);
+      returningHost.send('room.resume', { sessionToken: created.payload.sessionToken });
+      const restored = await returningHost.waitFor((m) => m.type === 'room.snapshot');
+      expect(restored.roomId).toBe(created.roomId);
+      expect(restored.payload.memberId).toBe(created.payload.memberId);
+      expect(restored.payload.snapshot).toMatchObject({ parked: true, round: { state: 'PAUSED', roundId: round.roundId } });
+      returningHost.send('room.wake');
+      expect((await returningHost.waitFor((m) => m.type === 'error')).payload.code).toBe('INVALID_STATE');
+      const returningGuest = await connectClient(`ws://127.0.0.1:${restarted.port}`);
+      returningGuest.send('room.resume', { sessionToken: joined.payload.sessionToken });
+      await returningGuest.waitFor((m) => m.type === 'room.snapshot');
+      returningHost.send('room.wake');
+      const reopened = await returningGuest.waitFor((m) => m.type === 'room.parked' && !m.payload.parked);
+      expect(reopened.payload.round.actions[created.payload.memberId].content).toBe('Saved action');
+      returningGuest.send('round.pass', { roundId: round.roundId, revision: reopened.payload.round.revision });
+      const lease = await returningHost.waitFor((m) => m.type === 'generation.assigned');
+      expect(lease.payload.combinedUserPrompt).toContain('Saved action');
+    } finally {
+      await roomServer.close();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   it('separates OOC and scene history, requires all scene outputs, and fences an expired lease', async () => {
     const host = await connectClient(wsUrl);
     const guest = await connectClient(wsUrl);
@@ -475,9 +527,59 @@ describe('ST Multiplayer RoomServer & Round State Machine', () => {
     expect((await fetch(archivePath, { headers: auth(created.payload.sessionToken) })).status).toBe(401);
   });
 
+  it.each(['room.leave', 'room.kick'])('advances when the last pending player is removed via %s', async (command) => {
+    const [host, ready, pending] = await Promise.all(Array.from({ length: 3 }, () => connectClient(wsUrl)));
+    openClients.push(host, ready, pending);
+    host.send('room.create', { displayName: 'Host', persona: { name: 'Host' }, api: { optIn: true } });
+    const created = await host.waitFor((m) => m.type === 'room.joined');
+    const { inviteCode } = created.payload.snapshot;
+    ready.send('room.join', { displayName: 'Ready', persona: { name: 'Ready' }, inviteCode });
+    pending.send('room.join', { displayName: 'Pending', persona: { name: 'Pending' }, inviteCode });
+    await ready.waitFor((m) => m.type === 'room.joined');
+    const removed = await pending.waitFor((m) => m.type === 'room.joined');
+    host.send('room.start');
+    const { payload: { round } } = await host.waitFor((m) => m.type === 'round.changed' && m.payload.round.state === 'COLLECTING');
+    const action = { roundId: round.roundId, revision: round.revision, content: 'Test action' };
+    for (const player of [host, ready]) {
+      player.send('round.submit', action);
+      await player.waitFor((m) => m.type === 'round.accepted');
+    }
+    if (command === 'room.leave') pending.send(command);
+    else host.send(command, { memberId: removed.payload.memberId });
+
+    const departed = await pending.waitFor((m) => m.type === 'member.changed' && m.payload.memberId === removed.payload.memberId);
+    const generating = await ready.waitFor((m) => m.type === 'round.changed' && m.payload.round.state === 'GENERATING');
+    const lease = await host.waitFor((m) => m.type === 'generation.assigned');
+    expect(generating.seq).toBe(departed.seq + 1);
+    expect(lease.payload.entries).toHaveLength(2);
+    expect(lease.payload.generationId).toBe(generating.payload.round.generationId);
+    expect(pending.messages.some((m) => m.seq === generating.seq)).toBe(false);
+  });
+
+  it('reopens participation when the sole player selected by the AI leaves', () => {
+    const manager = server.manager;
+    const { room, member: host } = manager.createRoom({ roomName: 'Directed room', displayName: 'Host', persona: { name: 'Host', description: '' }, api: { optIn: true } });
+    const { member: peer } = manager.joinRoom({ inviteCode: room.inviteCode, displayName: 'Peer', persona: { name: 'Peer', description: '' } });
+    const { member: selected } = manager.joinRoom({ inviteCode: room.inviteCode, displayName: 'Selected', persona: { name: 'Selected', description: '' } });
+    manager.updateConfig(room.roomId, host.memberId, { turnMode: 'ai_directed' });
+    manager.startRoom(room.roomId, host.memberId);
+    const { roundId, revision } = room.round;
+    manager.submitAction(room.roomId, host.memberId, roundId, revision, 'Action');
+    manager.passTurn(room.roomId, peer.memberId, roundId, revision);
+    const { assignedEvent } = manager.passTurn(room.roomId, selected.memberId, roundId, revision);
+    const task = assignedEvent!.envelope.payload as { roundId: number; revision: number; generationId: string; fencingToken: number; leaseToken: string };
+    manager.commitGenerationResult(room.roomId, host.memberId, { ...task, rawText: JSON.stringify({ publicContent: 'Next', nextTurnMemberIds: [selected.memberId] }) });
+    expect(room.round.eligibleMemberIds).toEqual([selected.memberId]);
+    const outcome = manager.leaveRoom(room.roomId, selected.memberId);
+    expect(outcome.assignedEvent).toBeUndefined();
+    expect(room.round.state).toBe('COLLECTING');
+    expect(room.round.eligibleMemberIds).toEqual([host.memberId, peer.memberId]);
+    expect(Object.values(room.round.actions).map((action) => action.status)).toEqual(['pending', 'pending']);
+  });
+
   it('shares the current story bundle with members and starts after guest verification', async () => {
     const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
-    const contextHashes = { card: hash('card'), lore: hash('lore'), regex: hash('regex'), preset: hash('preset') };
+    const contextHashes = { card: hash('card'), lore: hash('lore'), regex: hash('regex'), preset: hash({ format: 'openai', preset: {} }) };
     const contextHash = hash(contextHashes);
     const host = await connectClient(wsUrl);
     const guest = await connectClient(wsUrl);
@@ -512,8 +614,48 @@ describe('ST Multiplayer RoomServer & Round State Machine', () => {
     guest.send('member.update', { storyBundleHash: bundleHash });
     await host.waitFor((message) => message.type === 'member.changed' && message.payload.member?.storyBundleHash === bundleHash);
     host.send('room.start');
-    await guest.waitFor((message) => message.type === 'round.changed' && message.payload.round.state === 'COLLECTING');
+    const started = await guest.waitFor((message) => message.type === 'round.changed' && message.payload.round.state === 'COLLECTING');
     expect((await post(bundle)).status).toBe(409);
+
+    guest.send('room.prepare_generation_switch');
+    await guest.waitFor((message) => message.type === 'error' && message.payload.code === 'FORBIDDEN');
+    host.send('round.submit', { roundId: 1, revision: started.payload.round.revision, content: '保留本轮行动' });
+    await host.waitFor((message) => message.payload.round?.actions[created.memberId]?.status === 'submitted');
+    host.send('room.prepare_generation_switch');
+    const paused = await guest.waitFor((message) => message.payload.round?.state === 'PAUSED');
+    expect(paused.payload.round.actions[created.memberId].content).toBe('保留本轮行动');
+
+    const preset = { temp_openai: 0.4 };
+    const updatedHashes = { ...contextHashes, preset: hash({ format: 'openai', preset }) };
+    const updatedBundle = {
+      ...bundle, preset,
+      storyConfig: { ...bundle.storyConfig, contextHashes: updatedHashes, contextHash: hash(updatedHashes) },
+    };
+    expect((await post({ ...updatedBundle, preset: { temp_openai: 0.1 } })).status).toBe(400);
+    expect((await post(updatedBundle)).status).toBe(201);
+    await guest.waitFor((message) => message.type === 'config.changed' && message.payload.config.storyBundleHash !== bundleHash);
+    expect((await (await fetch(url, { headers: guestHeaders })).json()).preset).toEqual(preset);
+
+    guest.send('member.update', { api: { optIn: true, contextHash: updatedBundle.storyConfig.contextHash } });
+    await host.waitFor((message) => message.type === 'member.changed' && message.payload.member?.memberId === joined.memberId && message.payload.member.api.optIn);
+    host.send('config.update', { apiMode: 'assigned', assignedExecutorId: joined.memberId });
+    await guest.waitFor((message) => message.type === 'config.changed' && message.payload.config.apiMode === 'assigned');
+    host.send('room.resume_game');
+    const resumed = await guest.waitFor((message) => message.type === 'round.changed' && message.payload.round.state === 'COLLECTING' &&
+      message.payload.round.revision > paused.payload.round.revision);
+    guest.send('round.pass', { roundId: 1, revision: resumed.payload.round.revision });
+    const assigned = await guest.waitFor((message) => message.type === 'generation.assigned');
+    expect(assigned.payload.combinedUserPrompt).toContain('保留本轮行动');
+    expect(assigned.payload.config.storyConfig.contextHash).toBe(updatedBundle.storyConfig.contextHash);
+    expect((await post(bundle)).status).toBe(409);
+    host.send('room.prepare_generation_switch');
+    const scheduled = await guest.waitFor((message) => message.payload.round?.pauseAfterGeneration);
+    expect(scheduled.payload.round.generationId).toBe(assigned.payload.generationId);
+    const { roundId, revision, generationId, leaseToken, fencingToken } = assigned.payload;
+    guest.send('generation.result', { roundId, revision, generationId, leaseToken, fencingToken, rawText: '本轮剧情已生成。' });
+    const committed = await guest.waitFor((message) => message.type === 'turn.committed');
+    expect(committed.payload.nextRound).toMatchObject({ roundId: 2, state: 'PAUSED' });
+
     host.send('config.update', { storyConfig: { ...bundle.storyConfig, contextHash: hash('different') } });
     await guest.waitFor((message) => message.type === 'config.changed' && !message.payload.config.storyBundleHash);
     expect((await fetch(url, { headers: guestHeaders })).status).toBe(404);
@@ -572,7 +714,8 @@ describe('ST Multiplayer RoomServer & Round State Machine', () => {
     const results = members.map((memberId) => manager.submitAction(room.roomId, memberId, 1, revision, `Action for ${memberId}`));
     expect(results.filter((result) => result.assignedEvent)).toHaveLength(1);
     const task = results.at(-1)!.assignedEvent!.envelope.payload as {
-      roundId: number; revision: number; generationId: string; fencingToken: number; leaseToken: string; entries: Array<{ sceneId: string }>;
+      roundId: number; revision: number; generationId: string; fencingToken: number; leaseToken: string;
+      entries: Array<{ memberId: string; sceneId: string }>;
     };
     expect(sceneIds.map((sceneId) => task.entries.filter((entry) => entry.sceneId === sceneId).length)).toEqual(layout);
     const sceneOutputs = Object.fromEntries(sceneIds.map((sceneId) => [sceneId, `Reply for ${sceneId}`]));
@@ -580,5 +723,6 @@ describe('ST Multiplayer RoomServer & Round State Machine', () => {
     manager.mergeScenes(room.roomId, host.memberId, sceneIds[1], sceneIds[0]);
     expect(room.mergedScenes).toEqual([expect.objectContaining({ sceneId: sceneIds[1], mergedInto: sceneIds[0] })]);
     expect(room.messages[1].extra?.sceneOutputs).toEqual(sceneOutputs);
+    expect(room.messages[1].extra?.memberScenes).toEqual(Object.fromEntries(task.entries.map((entry) => [entry.memberId, entry.sceneId])));
   });
 });

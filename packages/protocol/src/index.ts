@@ -222,6 +222,7 @@ export const RoundSnapshotSchema = z.object({
   generationId: z.string().nullable(),
   executorMemberId: z.string().nullable(),
   deadlineAt: z.number().nullable().optional(),
+  pauseAfterGeneration: z.boolean().optional(),
   expectedNextMemberIds: z.array(z.string()).optional(),
   lastError: z.string().nullable().optional(),
 });
@@ -231,6 +232,7 @@ export const RoomSnapshotSchema = z.object({
   roomId: z.string(),
   name: z.string(),
   locked: z.boolean(),
+  parked: z.boolean().optional(),
   inviteCode: z.string().optional(),
   hostMemberId: z.string(),
   hostDisconnectedAt: z.number().nullable().optional(),

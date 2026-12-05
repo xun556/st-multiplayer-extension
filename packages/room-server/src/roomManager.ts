@@ -44,6 +44,12 @@ export interface GenerationLease {
   combinedText: string;
   entries: Array<SubmittedAction & { displayName: string; characterName: string; sceneName?: string; passed: boolean }>;
   sceneIds: string[];
+  memberScenes: Record<string, string>;
+}
+
+interface RoomUpdate {
+  events: ServerEnvelope[];
+  assignedEvent?: { targetMemberId: string; envelope: ServerEnvelope };
 }
 
 export interface RoomInternalState {
@@ -52,6 +58,7 @@ export interface RoomInternalState {
   inviteCode: string;
   passwordHash: string | null;
   locked: boolean;
+  parked: boolean;
   hostMemberId: string;
   hostDisconnectedAt: number | null;
   hostGraceDeadlineAt: number | null;
@@ -73,6 +80,7 @@ export interface RoomInternalState {
 const LEASE_TTL_MS = 90_000;
 const GENERATION_TIMEOUT_MS = 10 * 60_000;
 const MAX_OOC_MESSAGES = 200;
+const PARKED_SESSION_MS = 30 * 24 * 3600 * 1000;
 
 export function hashPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -116,6 +124,7 @@ export class RoomManager {
         roundRobinIndex: number;
         hostDisconnectedAt?: number | null;
         hostGraceDeadlineAt?: number | null;
+        parked?: boolean;
       };
 
       // Server restart invalidates any in-flight generation lease and marks members offline
@@ -136,6 +145,7 @@ export class RoomManager {
       }
       const wasCollecting = round.state === 'COLLECTING';
       if (round.state === 'LOCKED' || round.state === 'GENERATING' || round.state === 'COMMITTING') {
+        delete round.pauseAfterGeneration;
         round.state = 'FAILED';
         round.revision += 1;
         round.generationId = null;
@@ -154,6 +164,7 @@ export class RoomManager {
         inviteCode: row.invite_code,
         passwordHash: row.password_hash,
         locked: row.locked === 1,
+        parked: parsed.parked ?? false,
         hostMemberId: row.host_member_id,
         hostDisconnectedAt: parsed.hostDisconnectedAt ?? (wasCollecting ? Date.now() : null),
         hostGraceDeadlineAt: parsed.hostGraceDeadlineAt ?? null,
@@ -198,6 +209,7 @@ export class RoomManager {
       roundRobinIndex: room.roundRobinIndex,
       hostDisconnectedAt: room.hostDisconnectedAt,
       hostGraceDeadlineAt: room.hostGraceDeadlineAt,
+      parked: room.parked,
     });
     this.storage.saveRoomSnapshot({
       room_id: room.roomId,
@@ -244,6 +256,7 @@ export class RoomManager {
       roomId: room.roomId,
       name: room.name,
       locked: room.locked,
+      parked: room.parked,
       inviteCode: includeInviteCode ? room.inviteCode : undefined,
       hostMemberId: room.hostMemberId,
       hostDisconnectedAt: room.hostDisconnectedAt,
@@ -311,6 +324,7 @@ export class RoomManager {
       inviteCode,
       passwordHash: input.password ? hashPassword(input.password) : null,
       locked: false,
+      parked: false,
       hostMemberId: memberId,
       hostDisconnectedAt: null,
       hostGraceDeadlineAt: null,
@@ -526,7 +540,7 @@ export class RoomManager {
     events.push(this.emitEvent(room, 'member.changed', { action: 'disconnected', member }));
 
     // If host disconnects, pause room automatically and start host grace countdown
-    if (memberId === room.hostMemberId && room.round.state !== 'CLOSED') {
+    if (memberId === room.hostMemberId && room.round.state !== 'CLOSED' && !room.parked) {
       const now = Date.now();
       const graceSec = room.config.hostGraceSec ?? 120;
       room.hostDisconnectedAt = now;
@@ -560,6 +574,7 @@ export class RoomManager {
       room.activeLease &&
       (room.activeLease.executorMemberId === memberId || memberId === room.hostMemberId)
     ) {
+      delete room.round.pauseAfterGeneration;
       room.round.state = 'FAILED';
       room.round.revision += 1;
       room.round.generationId = null;
@@ -575,6 +590,7 @@ export class RoomManager {
   startRoom(roomId: string, hostId: string): ServerEnvelope {
     const room = this.getRoom(roomId);
     this.assertHost(room, hostId);
+    this.assertRoomUnparked(room);
     if (room.round.state !== 'LOBBY' || [...room.members.values()].filter((member) => member.connected).length < 2) {
       throw new RoomError('INVALID_STATE', '准备室至少需要两名在线成员才能开始');
     }
@@ -600,6 +616,7 @@ export class RoomManager {
     const room = this.getRoom(roomId);
     this.assertHost(room, hostId);
     room.activeLease = null;
+    delete room.round.pauseAfterGeneration;
     room.round.state = 'CLOSED';
     room.round.revision += 1;
     room.round.deadlineAt = null;
@@ -922,11 +939,12 @@ export class RoomManager {
     room: RoomInternalState,
     events: ServerEnvelope[],
   ): { targetMemberId: string; envelope: ServerEnvelope } | undefined {
+    if (room.round.state !== 'COLLECTING' || room.members.size < 2 || !room.round.eligibleMemberIds.length) return undefined;
     const allReady = room.round.eligibleMemberIds.every((id) => {
       const act = room.round.actions[id];
       return act && (act.status === 'submitted' || act.status === 'passed');
     });
-    if (!allReady || room.members.size < 2) return undefined;
+    if (!allReady) return undefined;
 
     let executor: Member;
     try {
@@ -978,6 +996,7 @@ export class RoomManager {
       combinedText,
       entries,
       sceneIds: split ? occupiedScenes.map((scene) => scene.sceneId) : [],
+      memberScenes: split ? Object.fromEntries([...room.members.values()].map((member) => [member.memberId, member.sceneId])) : {},
     };
     room.activeLease = lease;
     room.round.generationId = generationId;
@@ -1114,7 +1133,14 @@ export class RoomManager {
       authorLabel: room.config.storyConfig?.characterName ?? 'AI 叙事',
       content: input.rawText,
       createdAt: now + 1,
-      extra: parsed ? { publicContent: parsed.publicContent, sceneOutputs: parsed.sceneOutputs } : undefined,
+      extra: parsed ? {
+        publicContent: parsed.publicContent,
+        sceneOutputs: parsed.sceneOutputs,
+        ...(lease.sceneIds.length ? {
+          memberScenes: lease.memberScenes,
+          sceneNames: Object.fromEntries(lease.sceneIds.map((id) => [id, room.scenes.get(id)?.name ?? id])),
+        } : {}),
+      } : undefined,
       variables: input.variables,
     };
 
@@ -1140,7 +1166,7 @@ export class RoomManager {
     room.activeLease = null;
     room.round = {
       roundId: nextRoundId,
-      state: 'COLLECTING',
+      state: previousRound.pauseAfterGeneration ? 'PAUSED' : 'COLLECTING',
       revision: room.round.revision + 1,
       eligibleMemberIds: nextEligible,
       actions: nextActions,
@@ -1179,6 +1205,7 @@ export class RoomManager {
       throw new RoomError('INVALID_STATE', '当前没有匹配的生成任务');
     }
     room.activeLease = null;
+    delete room.round.pauseAfterGeneration;
     room.round.state = 'FAILED';
     room.round.revision += 1;
     room.round.generationId = null;
@@ -1190,6 +1217,7 @@ export class RoomManager {
   retryRound(roomId: string, hostId: string): { events: ServerEnvelope[]; assignedEvent?: { targetMemberId: string; envelope: ServerEnvelope } } {
     const room = this.getRoom(roomId);
     this.assertHost(room, hostId);
+    this.assertRoomUnparked(room);
     if (room.round.state !== 'FAILED') {
       throw new RoomError('INVALID_STATE', '仅 FAILED 状态可重试');
     }
@@ -1204,10 +1232,12 @@ export class RoomManager {
   reopenRound(roomId: string, hostId: string): ServerEnvelope {
     const room = this.getRoom(roomId);
     this.assertHost(room, hostId);
+    this.assertRoomUnparked(room);
     if (room.round.state !== 'FAILED' && room.round.state !== 'GENERATING' && room.round.state !== 'PAUSED') {
       throw new RoomError('INVALID_STATE', '当前状态无法退回收集');
     }
     room.activeLease = null;
+    delete room.round.pauseAfterGeneration;
     room.round.state = 'COLLECTING';
     room.round.revision += 1;
     room.round.generationId = null;
@@ -1224,6 +1254,7 @@ export class RoomManager {
       throw new RoomError('INVALID_STATE', '当前状态不能暂停');
     }
     room.activeLease = null;
+    delete room.round.pauseAfterGeneration;
     room.round.state = 'PAUSED';
     room.round.revision += 1;
     room.round.generationId = null;
@@ -1232,9 +1263,26 @@ export class RoomManager {
     return this.emitEvent(room, 'round.changed', { round: room.round });
   }
 
+  prepareGenerationSwitch(roomId: string, hostId: string): ServerEnvelope {
+    const room = this.getRoom(roomId);
+    this.assertHost(room, hostId);
+    if (room.round.state === 'COLLECTING') return this.pauseRoom(roomId, hostId);
+    if (room.round.state !== 'GENERATING') throw new RoomError('INVALID_STATE', '当前回合无需预约暂停');
+
+    const previousRound = room.round;
+    room.round = { ...previousRound, pauseAfterGeneration: true };
+    try {
+      return this.emitEvent(room, 'round.changed', { round: room.round });
+    } catch (error) {
+      room.round = previousRound;
+      throw error;
+    }
+  }
+
   resumeRoom(roomId: string, hostId: string): ServerEnvelope {
     const room = this.getRoom(roomId);
     this.assertHost(room, hostId);
+    this.assertRoomUnparked(room);
     if (room.round.state !== 'PAUSED') {
       throw new RoomError('INVALID_STATE', '房间未处于暂停状态');
     }
@@ -1243,6 +1291,52 @@ export class RoomManager {
     room.round.lastError = null;
     this.refreshRoundDeadline(room);
     return this.emitEvent(room, 'round.changed', { round: room.round });
+  }
+
+  parkRoom(roomId: string, hostId: string): ServerEnvelope {
+    const room = this.getRoom(roomId);
+    this.assertHost(room, hostId);
+    this.assertUnfrozen(room);
+    this.assertRoomUnparked(room);
+    const previousRound = room.round;
+    room.parked = true;
+    if (previousRound.state === 'COLLECTING') {
+      room.round = { ...previousRound, state: 'PAUSED', revision: previousRound.revision + 1, deadlineAt: null };
+    }
+    const now = Date.now();
+    try {
+      return this.emitEvent(room, 'room.parked', { parked: true, round: room.round }, undefined,
+        () => this.storage.extendRoomSessions(roomId, now, now + PARKED_SESSION_MS));
+    } catch (error) {
+      room.parked = false;
+      room.round = previousRound;
+      throw error;
+    }
+  }
+
+  wakeRoom(roomId: string, hostId: string): RoomUpdate {
+    const room = this.getRoom(roomId);
+    this.assertHost(room, hostId);
+    if (!room.parked || room.round.state === 'CLOSED') throw new RoomError('INVALID_STATE', '房间没有暂停留房');
+    if (Array.from(room.members.values()).filter((member) => member.connected).length < 2) {
+      throw new RoomError('INVALID_STATE', '至少两名成员返回后才能恢复本局');
+    }
+    const previousRound = room.round;
+    room.parked = false;
+    if (previousRound.state === 'PAUSED') {
+      room.round = { ...previousRound, state: 'COLLECTING', revision: previousRound.revision + 1, lastError: null };
+      this.refreshRoundDeadline(room);
+    }
+    let event;
+    try {
+      event = this.emitEvent(room, 'room.parked', { parked: false, round: room.round });
+    } catch (error) {
+      room.parked = true;
+      room.round = previousRound;
+      throw error;
+    }
+    const events = [event];
+    return { events, assignedEvent: this.tryLockAndAssignGeneration(room, events) };
   }
 
   updateMember(
@@ -1289,7 +1383,17 @@ export class RoomManager {
     if (patch.allowSceneSplit === false && room.scenes.size > 1) {
       throw new RoomError('INVALID_STATE', '关闭分头行动前请先合并场景');
     }
-    if (bundle && room.round.state !== 'LOBBY') throw new RoomError('INVALID_STATE', '请在准备室发布剧情包');
+    if (bundle && room.round.state !== 'LOBBY') {
+      const current = room.config.storyConfig;
+      const candidate = patch.storyConfig;
+      const before = current?.contextHashes;
+      const after = candidate?.contextHashes;
+      if (!before || !after || before.card !== after.card || before.lore !== after.lore || before.regex !== after.regex ||
+          before.preset === after.preset || (current?.mvuMode ?? 'none') !== (candidate?.mvuMode ?? 'none') ||
+          current?.characterName !== candidate?.characterName) {
+        throw new RoomError('INVALID_STATE', '开局后只能发布生成预设变更，角色卡、世界书、正则和变量模式须一致');
+      }
+    }
     const previousConfig = bundle && { ...room.config };
     if (patch.storyConfig && (patch.storyConfig.contextHash !== room.config.storyConfig?.contextHash ||
         patch.storyConfig.mvuMode !== room.config.storyConfig?.mvuMode)) {
@@ -1418,28 +1522,38 @@ export class RoomManager {
     return this.emitEvent(room, 'member.changed', { action: 'host_transferred', hostMemberId: newHostId, members: Array.from(room.members.values()) });
   }
 
-  kickMember(roomId: string, hostId: string, targetMemberId: string): ServerEnvelope {
+  kickMember(roomId: string, hostId: string, targetMemberId: string): RoomUpdate {
     const room = this.getRoom(roomId);
     this.assertHost(room, hostId);
     if (targetMemberId === hostId) throw new RoomError('VALIDATION_ERROR', '房主不能踢出自己');
     return this.removeMember(room, targetMemberId, 'kicked');
   }
 
-  leaveRoom(roomId: string, memberId: string): ServerEnvelope {
+  leaveRoom(roomId: string, memberId: string): RoomUpdate {
     const room = this.getRoom(roomId);
-    if (memberId === room.hostMemberId) return this.closeRoom(roomId, memberId);
+    if (memberId === room.hostMemberId) return { events: [this.closeRoom(roomId, memberId)] };
     return this.removeMember(room, memberId, 'left');
   }
 
-  private removeMember(room: RoomInternalState, targetMemberId: string, action: 'kicked' | 'left'): ServerEnvelope {
+  private removeMember(room: RoomInternalState, targetMemberId: string, action: 'kicked' | 'left'): RoomUpdate {
     if (!room.members.has(targetMemberId)) throw new RoomError('VALIDATION_ERROR', '成员不存在');
     room.members.delete(targetMemberId);
     room.config.turnOrder = room.config.turnOrder.filter((id) => id !== targetMemberId);
     room.round.eligibleMemberIds = room.round.eligibleMemberIds.filter((id) => id !== targetMemberId);
     delete room.round.actions[targetMemberId];
     delete room.sceneMoveRequests[targetMemberId];
+    if (!room.round.eligibleMemberIds.length && ['COLLECTING', 'PAUSED'].includes(room.round.state)) {
+      const now = Date.now();
+      room.round.eligibleMemberIds = [...room.members.keys()];
+      room.round.expectedNextMemberIds = [];
+      room.round.actions = Object.fromEntries([...room.members.values()].map(({ memberId, sceneId }) =>
+        [memberId, { memberId, sceneId, status: 'pending', content: '', updatedAt: now }]));
+      room.round.revision += 1;
+      this.refreshRoundDeadline(room);
+    }
     if (room.activeLease?.executorMemberId === targetMemberId) {
       room.activeLease = null;
+      delete room.round.pauseAfterGeneration;
       room.round.state = 'FAILED';
       room.round.revision += 1;
       room.round.generationId = null;
@@ -1447,9 +1561,10 @@ export class RoomManager {
       room.round.lastError = '执行者已离开，请切换执行者或退回收集';
     }
     if (room.members.size < 2 && room.round.state === 'COLLECTING') room.round.deadlineAt = null;
-    const event = this.emitEvent(room, 'member.changed', { action, memberId: targetMemberId, round: room.round, sceneMoveRequests: room.sceneMoveRequests });
-    this.storage.revokeSessions(room.roomId, targetMemberId);
-    return event;
+    const events = [this.emitEvent(room, 'member.changed', {
+      action, memberId: targetMemberId, round: room.round, sceneMoveRequests: room.sceneMoveRequests,
+    }, undefined, () => this.storage.revokeSessions(room.roomId, targetMemberId))];
+    return { events, assignedEvent: this.tryLockAndAssignGeneration(room, events) };
   }
 
   rotateInviteCode(roomId: string, hostId: string): string {
@@ -1466,6 +1581,10 @@ export class RoomManager {
     if (room.hostMemberId !== memberId) {
       throw new RoomError('FORBIDDEN', '仅房主可执行此操作');
     }
+  }
+
+  private assertRoomUnparked(room: RoomInternalState): void {
+    if (room.parked) throw new RoomError('INVALID_STATE', '房间已暂停留房，请由房主恢复本局');
   }
 
   private assertUnfrozen(room: RoomInternalState): void {

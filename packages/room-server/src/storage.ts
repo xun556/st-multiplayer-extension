@@ -179,6 +179,11 @@ export class RoomStorage {
     return { roomId: row.room_id, memberId: row.member_id, expiresAt: row.expires_at };
   }
 
+  extendRoomSessions(roomId: string, now: number, expiresAt: number): void {
+    this.db.prepare('UPDATE sessions SET expires_at = MAX(expires_at, ?) WHERE room_id = ? AND expires_at >= ?')
+      .run(expiresAt, roomId, now);
+  }
+
   revokeSessions(roomId: string, memberId?: string): void {
     if (memberId) {
       this.db.prepare('DELETE FROM sessions WHERE room_id = ? AND member_id = ?').run(roomId, memberId);

@@ -21,8 +21,9 @@ WebSocket 使用 JSON 文本信封。协议版本为 `1.0.0`。客户端帧上�
 | `room.create` / `room.join` | 空连接创建房间，或用邀请码和可选密码加入 |
 | `room.resume` | 空连接使用 `sessionToken` 和 `lastAckSeq` 恢复 |
 | `room.start` / `room.close` | 房主在至少两人在线时开始，或解散并撤销房间会话。准备室有剧情包时，在线非房主成员须已确认校验当前包 |
-| `room.leave` | 成员离开，房主离开会关闭房间 |
+| `room.leave` | 成员离开后按剩余成员重新判断能否推进回合，房主离开会关闭房间 |
 | `room.pause` / `room.resume_game` | 房主暂停或恢复回合 |
+| `room.park` / `room.wake` | 房主在生成结束后暂停留房，免除房主临时断线关闭并延长有效成员会话至至少 30 天。至少两名成员在线时可恢复 |
 | `room.lock` / `room.kick` / `room.transfer_host` / `room.rotate_invite` | 房主管理准入、成员和权限 |
 | `room.export` / `room.import` | 通过 WS 小型存档导出或导入。HTTP 端点支持较大存档 |
 | `member.update` | 成员修改显示名、Persona、头像引用和本地 API 授权。客户端校验剧情包后可报告当前 `storyBundleHash`，用 `null` 清除已报告的校验 |
@@ -45,13 +46,14 @@ WebSocket 使用 JSON 文本信封。协议版本为 `1.0.0`。客户端帧上�
 | `room.joined` | 成员 ID、会话令牌与房间快照 |
 | `room.snapshot` / `sync.events` | 完整状态或连续事件。长聊天快照带 `historyThroughSeq`，客户端先回放分页再解锁行动 |
 | `member.changed` / `room.locked` | 成员身份或在线状态、房间锁 |
+| `room.parked` | 持久化的留房状态 `parked` 和当前 `round`，快照也携带 `parked` |
 | `round.changed` / `round.accepted` | 权威回合状态，或草稿已持久化的直接确认 |
 | `scene.changed` / `config.changed` | 活跃场景、移动申请、历史合并映射或版本化配置摘要 |
 | `host.disconnect_warning` | 房主离线截止时间或恢复事件 |
 | `ooc.message` | 场外消息，独立于剧情与模型输入 |
 | `generation.assigned` | 仅向执行者发送，包含冻结行动、合并提示、租约和 fencing token |
 | `generation.claimed` / `generation.accepted` | 按请求 ID 对应领取或提交成功 |
-| `turn.committed` | 权威用户消息、AI 原文、变量快照及下一轮。结构化回复的公共正文与场景段落放在 AI 消息元数据中 |
+| `turn.committed` | 权威用户消息、AI 原文、变量快照及下一轮。分场景回复在 AI 消息元数据中保存公共正文、各场景段落、当轮成员与场景对应关系及场景名称 |
 | `room.invite_rotated` / `room.archive` | 发给房主的直接回执 |
 | `error` | 错误码与中文说明，例如 `UNAUTHORIZED`、`STALE_REVISION`、`LEASE_EXPIRED` |
 

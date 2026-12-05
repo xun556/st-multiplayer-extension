@@ -1,6 +1,12 @@
 # ST Multiplayer 开发进度
 
-最后更新为 2026-12-04。当前版本为 0.1.0 联机预览版。需求以 [PRD](SillyTavern-Multiplayer-PRD.md) 为准，接口与版本见 [兼容性矩阵](docs/compatibility-research.md)。
+最后更新为 2026-12-05。当前版本为 0.1.3 联机预览版。需求以 [PRD](SillyTavern-Multiplayer-PRD.md) 为准，接口与版本见 [兼容性矩阵](docs/compatibility-research.md)。
+
+## 0.1.3
+
+- 新增邀请复制、开局检查、暂停留房与续局，修复成员退出后本轮不再推进的问题。
+- 场外聊天新增带发言者的弹幕。分场景楼层显示公共剧情与玩家当轮所在场景，并提供其他场景和原始楼层入口。
+- 22 项 Vitest 测试通过。SillyTavern 1.19.1 双实例覆盖桌面和手机视口，也验证了剧情包与酒馆助手、MVU-Zod 的组合。公开 WSS 跨网络、手机真机和真实模型供应商待实测。
 
 ## 接管现场
 

@@ -1,8 +1,43 @@
 import { StmpClient } from './client.js';
-import { STAdapter } from './stAdapter.js';
+import { STAdapter, sceneHistoryBody } from './stAdapter.js';
 import { runStmpProbe } from './probe.js';
 
 const stmpClient = new StmpClient();
+
+function roomEndpoint(value) {
+  let url;
+  try { url = new URL(value.trim()); } catch { /* Show the same validation feedback for any malformed address. */ }
+  if (!url || !['ws:', 'wss:'].includes(url.protocol) || url.username || url.password || url.hash) {
+    throw new Error('请输入有效的 ws:// 或 wss:// 房间服务地址');
+  }
+  return url;
+}
+
+function startIssues(snap, mvuMode) {
+  const { members, config, hostMemberId } = snap;
+  const online = members.filter((member) => member.connected);
+  const issues = [];
+  if (online.length < 2) issues.push('还需要至少两位在线玩家');
+
+  const chosenId = config.apiMode === 'host' ? hostMemberId : config.assignedExecutorId;
+  const chosen = members.find((member) => member.memberId === chosenId);
+  const candidates = config.apiMode === 'round_robin' ? online : chosen?.connected ? [chosen] : [];
+  const authorized = candidates.filter((member) => member.api.optIn);
+  if (!authorized.length) {
+    issues.push(chosen ? `${chosen.displayName}需在线并授权本地 API` : config.apiMode === 'assigned'
+      ? '房主需指定一位在线的 API 执行者' : '至少一位在线玩家需授权本地 API');
+  } else if (config.storyBundleHash && !authorized.some((member) => member.api.contextHash === config.storyConfig?.contextHash)) {
+    issues.push(`API 执行者 ${authorized.map((member) => member.displayName).join('、')} 需校验剧情配置并刷新 API 授权`);
+  }
+  const waiting = config.storyBundleHash ? online.filter((member) =>
+    member.memberId !== hostMemberId && member.storyBundleHash !== config.storyBundleHash) : [];
+  if (waiting.length) issues.push(`${waiting.map((member) => member.displayName).join('、')}需打开「剧情包」检查本地配置`);
+  if (mvuMode !== 'none') {
+    const missing = members.filter((member) => !member.capabilities?.mvuMode || member.capabilities.mvuMode === 'none');
+    if (missing.length) issues.push(`${missing.map((member) => member.displayName).join('、')}需载入 MVU 后重新加入`);
+  }
+  return issues;
+}
 
 globalThis.stmpGenerateInterceptor = function stmpGenerateInterceptor(_chat, _contextSize, abort, type) {
   if (!stmpClient.adapter.isRoomChatCurrent()) return;
@@ -11,20 +46,66 @@ globalThis.stmpGenerateInterceptor = function stmpGenerateInterceptor(_chat, _co
   stmpClient.notify({ error: '联机聊天由房间回合推进，请先提交行动。' });
 };
 
-function sceneHistoryBody(content) {
-  if (typeof content !== 'string') return '';
-  let body = content.trim();
-  const json = body.match(/^```json\s*([\s\S]*?)\r?\n[ \t]*```(?=\s|$)/i)?.[1]?.trim() ?? body;
-  if (json.startsWith('{') && json.endsWith('}')) {
-    try {
-      const parsed = JSON.parse(json);
-      if (typeof parsed.content === 'string') body = parsed.content.trim();
-    } catch {
-      // Plain story text can start with a brace.
+function mountOocOverlay(doc) {
+  const overlay = doc.createElement('div');
+  overlay.className = 'stmp-ooc-overlay';
+  overlay.hidden = true;
+  overlay.setAttribute('aria-hidden', 'true');
+  overlay.setAttribute('popover', 'manual');
+  const lanes = Array.from({ length: 3 }, () => {
+    const lane = doc.createElement('div');
+    lane.className = 'stmp-ooc-lane';
+    return lane;
+  });
+  overlay.append(...lanes);
+  doc.body.append(overlay);
+
+  const pending = [];
+  const hide = () => {
+    overlay.hidePopover?.();
+    overlay.hidden = true;
+  };
+  const showNext = () => {
+    const lane = lanes.find((row) => !row.firstChild);
+    if (!lane || !pending.length) return;
+    const { authorLabel, content } = pending.shift();
+    const item = doc.createElement('div');
+    item.className = 'stmp-ooc-bullet';
+    const author = doc.createElement('strong');
+    author.textContent = `${authorLabel}：`;
+    const body = doc.createElement('span');
+    body.textContent = content;
+    item.append(author, body);
+    item.addEventListener('animationend', () => {
+      item.remove();
+      showNext();
+      if (lanes.every((row) => !row.firstChild)) hide();
+    }, { once: true });
+    if (overlay.hidden) {
+      overlay.hidden = false;
+      overlay.showPopover?.();
     }
-  }
-  const sections = [...body.matchAll(/<content(?:\s[^>]*)?>([\s\S]*?)<\/content\s*>/gi)];
-  return sections.length ? sections.map(([, text]) => text.trim()).filter(Boolean).join('\n\n') : body;
+    lane.append(item);
+  };
+
+  return {
+    push(message) {
+      if (pending.length >= 12) pending.shift();
+      pending.push(message);
+      showNext();
+    },
+    clear() {
+      if (overlay.hidden) return;
+      pending.length = 0;
+      for (const lane of lanes) lane.replaceChildren();
+      hide();
+    },
+    raise() {
+      if (overlay.hidden || !overlay.showPopover) return;
+      overlay.hidePopover();
+      overlay.showPopover();
+    },
+  };
 }
 
 function mountPanel() {
@@ -48,6 +129,7 @@ function mountPanel() {
       <div class="stmp-body">
         <div class="stmp-error" id="stmp-error" role="alert"></div>
         <div class="stmp-section" id="stmp-connect-section">
+          <button type="button" class="stmp-btn stmp-btn-primary" id="stmp-return-room" hidden></button>
           <div class="stmp-card stmp-section">
             <label class="stmp-field">房间服务
               <input class="stmp-input stmp-mono" id="stmp-ws-url" value="ws://127.0.0.1:8787" inputmode="url" spellcheck="false">
@@ -60,7 +142,7 @@ function mountPanel() {
           </div>
           <div class="stmp-fields stmp-connect-actions">
             <div class="stmp-card stmp-section">
-              <label class="stmp-field">邀请码<input class="stmp-input stmp-mono" id="stmp-invite-input" placeholder="输入房主的邀请码" spellcheck="false" autocapitalize="characters"></label>
+              <label class="stmp-field">邀请码或邀请信息<input class="stmp-input stmp-mono" id="stmp-invite-input" placeholder="粘贴房主分享的邀请" spellcheck="false" autocapitalize="off"></label>
               <button type="button" class="stmp-btn stmp-btn-primary" id="stmp-join-btn">
                 <i class="fa-solid fa-arrow-right-to-bracket" aria-hidden="true"></i> 加入房间
               </button>
@@ -94,8 +176,16 @@ function mountPanel() {
               <div class="stmp-invite" id="stmp-invite" hidden>
                 <span>邀请码</span>
                 <code id="stmp-invite-code"></code>
+                <button type="button" class="stmp-btn stmp-btn-sm" id="stmp-copy-invite">复制邀请</button>
               </div>
             </div>
+            <label class="stmp-field" id="stmp-invite-address-field" hidden>客机访问地址 <small>本机地址只适合在同一设备使用</small>
+              <input class="stmp-input stmp-mono" id="stmp-invite-address" placeholder="ws://房主局域网地址:8787" spellcheck="false">
+            </label>
+            <label class="stmp-field" id="stmp-invite-copy-field" hidden>选择并复制邀请信息
+              <input class="stmp-input stmp-mono" id="stmp-invite-copy-value" readonly>
+            </label>
+            <div id="stmp-invite-status" class="stmp-status-bar" role="status" hidden></div>
             <div class="stmp-room-progress">
               <div class="stmp-row">
                 <span id="stmp-room-round"></span>
@@ -109,10 +199,14 @@ function mountPanel() {
             </div>
             <div class="stmp-error" id="stmp-room-error" role="status"></div>
           </section>
+          <div class="stmp-status-bar" id="stmp-start-checks" role="status" hidden></div>
           <div class="stmp-row stmp-room-actions">
             <button type="button" class="stmp-btn stmp-btn-primary" id="stmp-start" hidden>
               <i class="fa-solid fa-play" aria-hidden="true"></i> 开始游戏
             </button>
+            <button type="button" class="stmp-btn stmp-btn-primary" id="stmp-wake-room" hidden>恢复本局</button>
+            <button type="button" class="stmp-btn" id="stmp-park-room" hidden>暂停留房</button>
+            <button type="button" class="stmp-btn" id="stmp-step-away" hidden>回酒馆，稍后回来</button>
             <button type="button" class="stmp-btn" id="stmp-sync-btn">
               <i class="fa-solid fa-arrows-rotate" aria-hidden="true"></i> 返回聊天 / 同步
             </button>
@@ -143,6 +237,22 @@ function mountPanel() {
             <label class="stmp-check"><input id="stmp-opt-in" type="checkbox"> 授权本地 API 为房间生成</label>
             <label class="stmp-field">分享头像<input class="stmp-input" type="file" id="stmp-avatar" accept="image/png,image/jpeg,image/webp"></label>
           </div>
+          <details class="stmp-fold" id="stmp-generation-settings">
+            <summary><i class="fa-solid fa-sliders" aria-hidden="true"></i> 切换 API / 预设</summary>
+            <div class="stmp-fold-body stmp-section">
+              <div id="stmp-switch-status" class="stmp-status-bar" role="status"></div>
+              <div class="stmp-row"><button type="button" class="stmp-btn" id="stmp-prepare-switch">暂停并切换</button></div>
+              <label class="stmp-field">本地 API 连接<select class="stmp-input" id="stmp-connection-profile"></select></label>
+              <div class="stmp-row">
+                <button type="button" class="stmp-btn" id="stmp-switch-profile">切换连接</button>
+                <button type="button" class="stmp-btn" id="stmp-refresh-api">刷新 API 状态</button>
+              </div>
+              <div class="stmp-section" id="stmp-room-preset-settings">
+                <label class="stmp-field">房间聊天补全预设<select class="stmp-input" id="stmp-room-preset"></select></label>
+                <div class="stmp-row"><button type="button" class="stmp-btn" id="stmp-switch-preset">应用并发布预设</button></div>
+              </div>
+            </div>
+          </details>
           <details class="stmp-fold" id="stmp-story-panel">
             <summary><i class="fa-solid fa-book-open" aria-hidden="true"></i> 剧情包</summary>
             <div class="stmp-fold-body stmp-section">
@@ -160,7 +270,7 @@ function mountPanel() {
             <div class="stmp-fold-body stmp-section">
               <div class="stmp-log" id="stmp-ooc-log"></div>
               <label class="stmp-field">场外消息<input class="stmp-input" id="stmp-ooc-input" maxlength="4000"></label>
-              <div class="stmp-row"><button type="button" class="stmp-btn" id="stmp-ooc-send">发送场外消息</button></div>
+              <div class="stmp-row"><button type="button" class="stmp-btn" id="stmp-ooc-send">发送弹幕</button></div>
             </div>
           </details>
           <details class="stmp-fold">
@@ -201,45 +311,57 @@ function mountPanel() {
                 <label class="stmp-field">API 模式<select class="stmp-input" id="stmp-api-mode">
                   <option value="host">房主</option><option value="assigned">指定玩家</option><option value="round_robin">轮换</option>
                 </select></label>
-                <label class="stmp-field">回合模式<select class="stmp-input" id="stmp-turn-mode"><option value="all">全员</option><option value="ai_directed">AI 指定下一轮成员</option></select></label>
+                <label class="stmp-field" id="stmp-assigned-member-field" hidden>API 执行者<select class="stmp-input" id="stmp-assigned-member"></select></label>
                 <label class="stmp-field">变量同步<select class="stmp-input" id="stmp-mvu-mode">
                   <option value="none">关闭</option><option value="mvu">MVU</option><option value="mvu-zod">MVU-Zod</option>
                 </select></label>
                 <label class="stmp-field">回合限时 <small>秒，0 为不限时</small><input class="stmp-input" id="stmp-timeout" type="number" min="0" max="3600"></label>
-                <label class="stmp-field">房主断线宽限 <small>秒</small><input class="stmp-input" id="stmp-grace" type="number" min="10" max="1800"></label>
-                <label class="stmp-check"><input id="stmp-allow-split" type="checkbox"> 允许分头行动</label>
               </div>
+              <details class="stmp-fold">
+                <summary>高级回合设置</summary>
+                <div class="stmp-fold-body stmp-fields">
+                  <label class="stmp-field">回合模式<select class="stmp-input" id="stmp-turn-mode"><option value="all">全员</option><option value="ai_directed">AI 指定下一轮成员</option></select></label>
+                  <label class="stmp-field">房主断线宽限 <small>秒</small><input class="stmp-input" id="stmp-grace" type="number" min="10" max="1800"></label>
+                  <label class="stmp-check"><input id="stmp-allow-split" type="checkbox"> 允许分头行动</label>
+                </div>
+              </details>
               <div class="stmp-row"><button type="button" class="stmp-btn" id="stmp-config">保存回合与 API 设置</button></div>
-              <h3 class="stmp-section-title">场景管理</h3>
-              <label class="stmp-field">新场景名称<input class="stmp-input" id="stmp-scene-name" maxlength="80"></label>
-              <div class="stmp-row"><button type="button" class="stmp-btn" id="stmp-scene-create">创建场景</button></div>
-              <div class="stmp-fields">
-                <label class="stmp-field">目标场景<select class="stmp-input" id="stmp-target-scene"></select></label>
-                <label class="stmp-field">合并来源场景<select class="stmp-input" id="stmp-source-scene"></select></label>
-              </div>
-              <div class="stmp-row">
-                <button type="button" class="stmp-btn" id="stmp-scene-move">移动所选成员</button>
-                <button type="button" class="stmp-btn" id="stmp-scene-approve">批准移动申请</button>
-                <button type="button" class="stmp-btn" id="stmp-scene-rename">按上方名称重命名目标</button>
-                <button type="button" class="stmp-btn" id="stmp-scene-merge">合并场景</button>
-              </div>
-            </div>
-          </details>
-          <details class="stmp-fold" id="stmp-dm">
-            <summary><i class="fa-solid fa-terminal" aria-hidden="true"></i> 生成诊断</summary>
-            <div class="stmp-fold-body">
-              <pre class="stmp-log" id="stmp-dm-timing"></pre>
-              <pre class="stmp-log" id="stmp-dm-log"></pre>
+              <details class="stmp-fold" id="stmp-scene-tools">
+                <summary>场景管理</summary>
+                <div class="stmp-fold-body stmp-section">
+                  <label class="stmp-field">场景名称<input class="stmp-input" id="stmp-scene-name" maxlength="80"></label>
+                  <div class="stmp-row"><button type="button" class="stmp-btn" id="stmp-scene-create">创建场景</button></div>
+                  <div class="stmp-fields">
+                    <label class="stmp-field">目标场景<select class="stmp-input" id="stmp-target-scene"></select></label>
+                    <label class="stmp-field" id="stmp-source-scene-field">合并来源场景<select class="stmp-input" id="stmp-source-scene"></select></label>
+                  </div>
+                  <div class="stmp-row">
+                    <button type="button" class="stmp-btn" id="stmp-scene-move">移动所选成员</button>
+                    <button type="button" class="stmp-btn" id="stmp-scene-approve">批准移动申请</button>
+                    <button type="button" class="stmp-btn" id="stmp-scene-rename">按上方名称重命名目标</button>
+                    <button type="button" class="stmp-btn" id="stmp-scene-merge">合并场景</button>
+                  </div>
+                </div>
+              </details>
             </div>
           </details>
         </div>
-        <div class="stmp-footer">
-          <button type="button" class="stmp-btn stmp-btn-quiet" id="stmp-probe-btn">
-            <i class="fa-solid fa-stethoscope" aria-hidden="true"></i> 运行环境探针
-          </button>
-        </div>
+        <details class="stmp-fold">
+          <summary><i class="fa-solid fa-stethoscope" aria-hidden="true"></i> 排障</summary>
+          <div class="stmp-fold-body stmp-section">
+            <div class="stmp-row"><button type="button" class="stmp-btn" id="stmp-probe-btn">运行环境探针</button></div>
+            <details class="stmp-fold" id="stmp-dm" hidden>
+              <summary><i class="fa-solid fa-terminal" aria-hidden="true"></i> 生成诊断</summary>
+              <div class="stmp-fold-body">
+                <pre class="stmp-log" id="stmp-dm-timing"></pre>
+                <pre class="stmp-log" id="stmp-dm-log"></pre>
+              </div>
+            </details>
+          </div>
+        </details>
       </div>`;
   doc.body.appendChild(container);
+  const oocOverlay = mountOocOverlay(doc);
 
   const { parent, trigger } = stmpClient.adapter.getRoomPanelMenu();
   const entry = doc.createElement('a');
@@ -252,7 +374,9 @@ function mountPanel() {
   parent.appendChild(entry);
   entry.addEventListener('click', (event) => {
     event.preventDefault();
+    render();
     container.showModal();
+    oocOverlay.raise();
   });
   container.addEventListener('close', () => (trigger ?? entry).focus({ preventScroll: true }));
 
@@ -320,12 +444,14 @@ function mountPanel() {
   let storyPreview;
   let storyBusy = false;
   let storyImporting = false;
+  const canSwitchGeneration = (state) => ['LOBBY', 'PAUSED', 'FAILED'].includes(state);
   let observedPhase;
   let phaseObservedAt;
   const actionIssue = () => {
     if (!stmpClient.snapshot || !stmpClient.adapter.isRoomChatCurrent()) return '请切回联机聊天';
     if (!stmpClient.connected) return '连接中断，草稿已保留';
     if (stmpClient.syncing || storyImporting) return '正在同步，草稿已保留';
+    if (stmpClient.snapshot.parked) return '房间已暂停留房，等待房主恢复';
     const { round } = stmpClient.snapshot;
     const roundIssues = { LOBBY: '等待房主开始游戏', GENERATING: '正在生成，下一轮可以发送', PAUSED: '房间已暂停', FAILED: '等待房主处理生成失败' };
     if (round.state !== 'COLLECTING') return roundIssues[round.state] ?? '本轮已锁定，草稿已保留';
@@ -406,13 +532,40 @@ function mountPanel() {
       : host && snap.round.state === 'LOBBY' && waiting.length ? '等待校验 · ' + waiting.map((item) => item.displayName).join('、')
       : host && snap.round.state === 'LOBBY' ? '在线玩家已完成剧情包校验'
       : member?.storyBundleHash === bundleHash ? '本地配置已通过校验'
-      : '已发布 · ' + snap.config.storyConfig?.characterName;
+      : '已发布 · ' + (snap.config.storyConfig?.presetSummary || snap.config.storyConfig?.characterName);
     showRows($('story-diff'), storyPreview?.result.rows ?? []);
     $('story-publish').hidden = !host || snap.round.state !== 'LOBBY';
     $('story-check').hidden = !published;
-    $('story-import').hidden = !storyPreview || storyPreview.result.matched || snap.round.state !== 'LOBBY';
+    const importable = snap.round.state === 'LOBBY' || storyPreview?.result.mismatched.every((part) => part === 'preset');
+    $('story-import').hidden = !storyPreview || storyPreview.result.matched || !importable || !canSwitchGeneration(snap.round.state);
+    $('story-import').textContent = snap.round.state === 'LOBBY' ? '确认导入' : '应用房间预设';
     for (const id of ['story-publish', 'story-check', 'story-import']) $(id).disabled = storyBusy || !ready;
-    return waiting.length === 0;
+    $('story-import').disabled ||= Boolean(stmpClient.generation);
+  };
+  const renderGenerationSettings = (snap, member, host, ready) => {
+    const { state, pauseAfterGeneration } = snap.round;
+    const canSwitch = ready && canSwitchGeneration(state) && !storyBusy && !stmpClient.generation;
+    const apiDisconnected = member?.api.optIn && stmpClient.adapter.getContext()?.onlineStatus === 'no_connection';
+    const { presets, currentPreset, profiles } = stmpClient.adapter.readGenerationChoices();
+    updateSelect($('connection-profile'), [['', profiles.length ? '选择已保存的连接' : '请先在酒馆保存连接配置'], ...profiles]);
+    updateSelect($('room-preset'), [['', currentPreset ? `当前预设 · ${currentPreset}` : '请在酒馆启用聊天补全'],
+      ...presets.map((name) => [name, name])]);
+    $('room-preset-settings').hidden = !host;
+    $('prepare-switch').hidden = !host || !['COLLECTING', 'GENERATING'].includes(state);
+    $('prepare-switch').disabled = !ready || Boolean(pauseAfterGeneration);
+    $('prepare-switch').textContent = state === 'GENERATING' ? '本轮生成后暂停' : '暂停并切换';
+    $('switch-status').textContent = storyBusy ? '正在更新生成设置…'
+      : pauseAfterGeneration ? '本轮生成结束后暂停'
+      : canSwitch && apiDisconnected ? '本地模型尚未连接。重新连接后请刷新 API 状态。'
+      : state === 'PAUSED' ? '已暂停，可切换 API 或预设。完成后由房主继续。'
+      : state === 'FAILED' ? '可切换 API 或预设，随后重试本轮。'
+      : state === 'COLLECTING' ? '房主暂停后即可切换，已提交的行动会保留。'
+      : state === 'GENERATING' ? '当前生成结束后可切换。' : '';
+    $('connection-profile').disabled = !canSwitch || profiles.length === 0;
+    $('room-preset').disabled = !canSwitch || presets.length === 0;
+    $('switch-profile').disabled = $('connection-profile').disabled || !$('connection-profile').value;
+    $('switch-preset').disabled = $('room-preset').disabled || !$('room-preset').value;
+    $('refresh-api').disabled = !canSwitch || !member?.api.optIn;
   };
   const renderCountdown = () => {
     const snap = stmpClient.snapshot;
@@ -450,8 +603,12 @@ function mountPanel() {
     const api = [apiLabels[snap.config.apiMode], executor?.displayName, executor?.api.providerLabel, executor?.api.modelLabel];
     setText('room-title', snap.name);
     setText('connection', connection);
-    setText('phase', labels[round.state] ?? round.state);
-    setText('invite-code', snap.inviteCode ?? '');
+    setText('phase', snap.parked ? '已留房' : labels[round.state] ?? round.state);
+    if ($('invite-code').textContent !== (snap.inviteCode ?? '')) {
+      $('invite-copy-field').hidden = true;
+      $('invite-status').hidden = true;
+      setText('invite-code', snap.inviteCode ?? '');
+    }
     setText('room-round', `第 ${round.roundId} 轮`);
     setText('room-ready', `${ready}/${total} 已准备`);
     setText('room-time', time);
@@ -516,44 +673,72 @@ function mountPanel() {
       for (const pending of avatars.values()) void pending.then((url) => { if (url) URL.revokeObjectURL(url); });
       avatars.clear();
       avatarRoom = snap?.roomId;
+      oocOverlay.clear();
+      $('invite-copy-field').hidden = true;
+      $('invite-status').hidden = true;
+      $('invite-address').value = '';
     }
+    if (!snap || !stmpClient.adapter.isRoomChatCurrent()) oocOverlay.clear();
+    else if (extra.oocMessage) oocOverlay.push(extra.oocMessage);
     $('connect-section').classList.toggle('stmp-hidden', Boolean(snap));
     $('room-section').classList.toggle('stmp-hidden', !snap);
     renderComposer();
     renderRoundActions(snap);
+    stmpClient.adapter.renderSceneMessages(snap, stmpClient.memberId);
     if (!snap) {
       storyPreview = undefined;
+      const saved = stmpClient.savedRoom();
+      $('return-room').hidden = !saved;
+      $('return-room').disabled = stmpClient.syncing || stmpClient.leaving;
+      setText('return-room', saved ? `返回上次的房间 · ${saved.roomName || '多人联机'}` : '');
       $('story-panel').dataset.bundle = '';
+      $('dm').hidden = true;
       return;
     }
     const { round } = snap;
     const member = snap.members.find((item) => item.memberId === stmpClient.memberId);
     const host = member?.memberId === snap.hostMemberId;
     const ready = stmpClient.connected && !stmpClient.syncing && !storyImporting && stmpClient.adapter.isRoomChatCurrent();
+    const onlineCount = snap.members.filter((item) => item.connected).length;
+    $('invite-address-field').hidden = !snap.inviteCode || !['127.0.0.1', 'localhost', '[::1]'].includes(roomEndpoint(stmpClient.url).hostname);
+    $('park-room').hidden = !host || snap.parked || ['GENERATING', 'LOCKED', 'COMMITTING'].includes(round.state);
+    $('park-room').disabled = !ready;
+    $('wake-room').hidden = !host || !snap.parked;
+    $('wake-room').disabled = !ready || onlineCount < 2;
+    $('step-away').hidden = !snap.parked || stmpClient.savedRoom()?.token !== stmpClient.sessionToken;
+    $('step-away').disabled = stmpClient.syncing || storyImporting;
+    $('leave-btn').disabled = (stmpClient.connected && stmpClient.syncing) || (host && snap.parked && !stmpClient.connected);
+    setText('leave-btn', host ? '解散房间' : '退出房间');
     $('opt-in').checked = member?.api.optIn ?? false;
     $('opt-in').disabled = !ready;
     $('avatar').disabled = !ready;
     $('ooc-send').disabled = !ready;
     $('host-tools').hidden = !host;
     for (const button of $('host-tools').querySelectorAll('button')) button.disabled = !ready;
-    const storyReady = renderStory(snap, member, host, ready);
-    $('start').hidden = !host || round.state !== 'LOBBY';
-    const enabled = { start: round.state === 'LOBBY' && storyReady, pause: ['COLLECTING', 'GENERATING'].includes(round.state), resume: round.state === 'PAUSED', cancel: round.state === 'GENERATING', retry: round.state === 'FAILED', reopen: ['FAILED', 'PAUSED', 'GENERATING'].includes(round.state), 'force-lock': round.state === 'COLLECTING', 'force-pass': round.state === 'COLLECTING' };
-    for (const [id, allowed] of Object.entries(enabled)) $(id).disabled = !ready || !allowed;
+    renderGenerationSettings(snap, member, host, ready);
+    renderStory(snap, member, host, ready);
+    const actions = { pause: ['COLLECTING', 'GENERATING'].includes(round.state), resume: round.state === 'PAUSED', cancel: round.state === 'GENERATING', retry: round.state === 'FAILED', reopen: ['FAILED', 'PAUSED', 'GENERATING'].includes(round.state), 'force-lock': round.state === 'COLLECTING', 'force-pass': round.state === 'COLLECTING' };
+    for (const [id, relevant] of Object.entries(actions)) {
+      $(id).hidden = snap.parked || !relevant;
+      $(id).disabled = !ready || $(id).hidden;
+    }
     $('lock').textContent = snap.locked ? '解锁房间' : '锁房';
     renderPlayers(snap);
-    showRows($('ooc-log'), snap.oocMessages.map((message) => message.authorLabel + ' · ' + message.content));
+    showRows($('ooc-log'), snap.oocMessages.map((message) => `${message.authorLabel}：${message.content}`));
     const scenes = snap.scenes.map((scene) => [scene.sceneId, scene.name]);
     const historic = new Set(snap.messages.flatMap((message) => Object.keys(message.extra?.sceneOutputs ?? {})));
     const known = new Set(snap.scenes.map((scene) => scene.sceneId));
     const labelsByScene = new Map(snap.mergedScenes?.map((scene) => [scene.sceneId, scene.name]));
     updateSelect($('view-scene'), [['', '公共剧情'], ...scenes, ...[...historic].filter((id) => !known.has(id)).map((id) => [id, (labelsByScene.get(id) ?? id) + '（历史场景）'])]);
     const view = $('view-scene').value;
+    $('scene-request').hidden = !snap.config.allowSceneSplit || scenes.length < 2;
     $('scene-request').disabled = !ready || !known.has(view) || member?.sceneId === view;
     showRows($('scene-history'), snap.messages.filter((message) => message.role === 'assistant')
       .map((message) => sceneHistoryBody(view ? message.extra?.sceneOutputs?.[view] : message.extra?.publicContent ?? message.content))
       .filter(Boolean));
-    updateSelect($('target-member'), snap.members.map((item) => [item.memberId, item.displayName]));
+    const memberOptions = snap.members.map((item) => [item.memberId, item.displayName]);
+    updateSelect($('target-member'), [['', '选择要操作的成员'], ...memberOptions]);
+    updateSelect($('assigned-member'), [['', '选择 API 执行者'], ...memberOptions]);
     updateSelect($('target-scene'), scenes);
     updateSelect($('source-scene'), scenes);
     const nextKey = snap.roomId + '/' + snap.config.configRevision;
@@ -565,8 +750,28 @@ function mountPanel() {
       $('mvu-mode').value = snap.latestVariables?.mvuMode ?? snap.config.storyConfig?.mvuMode ?? 'none';
       $('timeout').value = snap.config.roundTimeoutSec;
       $('grace').value = snap.config.hostGraceSec;
-      if (snap.config.assignedExecutorId) $('target-member').value = snap.config.assignedExecutorId;
+      $('assigned-member').value = snap.config.assignedExecutorId ?? '';
     }
+    const inLobby = round.state === 'LOBBY' && !snap.parked;
+    const issues = inLobby ? startIssues(snap, $('mvu-mode').value) : [];
+    $('start-checks').hidden = !inLobby && !snap.parked;
+    setText('start-checks', snap.parked
+      ? onlineCount < 2 ? '房间已保留，至少两名成员返回后房主可以恢复' : '房间已保留，等待房主恢复本局'
+      : issues.length ? issues.join('；') : host ? '开局条件已满足' : '开局条件已满足，等待房主开始');
+    $('start').hidden = !host || !inLobby;
+    $('start').disabled = !ready || issues.length > 0 || storyBusy;
+    $('assigned-member-field').hidden = $('api-mode').value !== 'assigned';
+    $('scene-tools').hidden = !snap.config.allowSceneSplit;
+    for (const id of ['scene-move', 'scene-approve', 'scene-merge', 'source-scene-field']) $(id).hidden = scenes.length < 2;
+    const target = snap.members.find((item) => item.memberId === $('target-member').value);
+    const isOther = Boolean(target && target.memberId !== stmpClient.memberId);
+    $('force-pass').disabled ||= !target || !round.eligibleMemberIds.includes(target.memberId) || round.actions[target.memberId]?.status !== 'pending';
+    $('transfer').disabled ||= !isOther || !target?.connected || round.state === 'GENERATING';
+    $('kick').disabled ||= !isOther;
+    $('scene-move').disabled ||= !target;
+    $('scene-approve').disabled ||= !target || !snap.sceneMoveRequests?.[target.memberId];
+    setText('transfer', isOther ? `转让房主给 ${target.displayName}` : '转让房主');
+    setText('kick', isOther ? `移出 ${target.displayName}` : '移出成员');
     const canSeeGenerationLog = host || round.executorMemberId === stmpClient.memberId;
     $('dm').hidden = !canSeeGenerationLog && !stmpClient.generationTiming && !stmpClient.turnSyncTiming;
     setText('dm-log', canSeeGenerationLog
@@ -574,14 +779,22 @@ function mountPanel() {
     renderCountdown();
   };
 
+  const readInvite = () => {
+    const parts = $('invite-input').value.trim().split(/\s+/);
+    if (parts.length !== 3 || parts[0].toUpperCase() !== 'STMP' || !/^[a-z0-9_-]{4,64}$/i.test(parts[2])) return;
+    $('ws-url').value = roomEndpoint(parts[1]).href;
+    $('invite-input').value = parts[2].toUpperCase();
+  };
   const enter = async (create, archive) => {
     stmpClient.adapter.assertChatAvailable();
+    if (stmpClient.syncing || stmpClient.leaving) throw new Error('正在切换房间，请稍候');
     $('create-btn').disabled = true;
     $('join-btn').disabled = true;
     $('import-btn').disabled = true;
     try {
       const name = $('display-name').value.trim() || (create ? '房主' : '玩家');
-      await stmpClient.connect($('ws-url').value.trim());
+      if (!create) readInvite();
+      await stmpClient.connect(roomEndpoint($('ws-url').value).href);
       const common = {
         displayName: name,
         password: $('password').value || undefined,
@@ -627,6 +840,27 @@ function mountPanel() {
   };
   bind('create-btn', () => enter(true));
   bind('join-btn', () => enter(false));
+  bind('invite-input', readInvite, 'change');
+  bind('return-room', () => stmpClient.restore(true));
+  bind('copy-invite', async () => {
+    const address = $('invite-address-field').hidden ? '' : $('invite-address').value.trim();
+    const url = roomEndpoint(address || stmpClient.url);
+    url.search = '';
+    const value = `STMP ${url.href} ${stmpClient.snapshot.inviteCode}`;
+    const output = $('invite-copy-value');
+    output.value = value;
+    try {
+      if (!globalThis.navigator?.clipboard?.writeText) throw new Error();
+      await globalThis.navigator.clipboard.writeText(value);
+      $('invite-copy-field').hidden = true;
+      $('invite-status').hidden = false;
+      setText('invite-status', '邀请已复制');
+    } catch {
+      $('invite-status').hidden = true;
+      $('invite-copy-field').hidden = false;
+      output.select();
+    }
+  });
   bind('import-btn', async () => {
     const file = $('import-file').files?.[0];
     if (!file || file.size > 63 * 1024 * 1024) throw new Error('请选择不超过 63 MiB 的联机 JSON 存档');
@@ -647,8 +881,16 @@ function mountPanel() {
     renderComposer();
   });
   bind('sync-btn', () => stmpClient.connected ? stmpClient.requestSnapshot() : stmpClient.reconnect());
+  bind('park-room', () => send('room.park'));
+  bind('wake-room', () => send('room.wake'));
+  bind('step-away', async () => {
+    if (stmpClient.snapshot?.parked && stmpClient.savedRoom()?.token === stmpClient.sessionToken) {
+      await stmpClient.leaveLocal(undefined, { forgetSaved: false });
+    }
+  });
   bind('leave-btn', async () => {
-    if (stmpClient.snapshot.hostMemberId === stmpClient.memberId && !globalThis.confirm('房主退出会解散房间。要退出吗？')) return;
+    const host = stmpClient.snapshot.hostMemberId === stmpClient.memberId;
+    if (host && !globalThis.confirm('确定解散房间？仍要继续跑团时，请使用「暂停留房」。')) return;
     if (stmpClient.connected) send('room.leave');
     else await stmpClient.leaveLocal();
   });
@@ -684,6 +926,59 @@ function mountPanel() {
       render();
     }
   };
+  const generationSwitchGuard = () => {
+    const { roomId, sessionVersion } = stmpClient;
+    const assertCurrent = () => {
+      if (stmpClient.roomId !== roomId || stmpClient.sessionVersion !== sessionVersion || !stmpClient.connected ||
+          stmpClient.syncing || stmpClient.generation || !stmpClient.adapter.isRoomChatCurrent() ||
+          !canSwitchGeneration(stmpClient.snapshot?.round.state)) {
+        throw new Error('请在当前联机聊天的准备室、暂停或生成失败时切换');
+      }
+    };
+    assertCurrent();
+    return assertCurrent;
+  };
+  const switchGeneration = (operation) => operateStory(async () => {
+    const assertCurrent = generationSwitchGuard();
+    storyImporting = true;
+    stmpClient.adapter.changingGenerationSettings = true;
+    render();
+    try {
+      await operation(assertCurrent);
+    } finally {
+      stmpClient.adapter.changingGenerationSettings = false;
+      storyImporting = false;
+    }
+  });
+  bind('prepare-switch', () => send('room.prepare_generation_switch'));
+  bind('connection-profile', render, 'change');
+  bind('room-preset', render, 'change');
+  bind('switch-profile', () => switchGeneration(async (assertCurrent) => {
+    try {
+      await stmpClient.adapter.switchConnectionProfile($('connection-profile').value, assertCurrent);
+    } finally {
+      assertCurrent();
+      await stmpClient.refreshApi(assertCurrent);
+    }
+  }));
+  bind('refresh-api', () => switchGeneration((assertCurrent) => stmpClient.refreshApi(assertCurrent)));
+  bind('switch-preset', () => switchGeneration(async (assertCurrent) => {
+    const snap = stmpClient.snapshot;
+    if (snap.hostMemberId !== stmpClient.memberId) throw new Error('只有房主可以发布房间预设');
+    const name = $('room-preset').value;
+    if (!name || !globalThis.confirm(`将应用「${name}」并向房间成员发布这套聊天补全预设。确认切换？`)) return;
+    const mode = snap.round.state === 'LOBBY' ? $('mvu-mode').value : snap.config.storyConfig?.mvuMode ?? 'none';
+    const storyConfig = await stmpClient.adapter.selectRoomPreset(name, async () => {
+      const bundle = await stmpClient.adapter.buildStoryBundle(mode);
+      bundle.storyConfig.presetSummary = name.slice(0, 120);
+      assertCurrent();
+      await stmpClient.publishStoryBundle(bundle);
+      return bundle.storyConfig;
+    });
+    stmpClient.persistSession();
+    await stmpClient.refreshApi(assertCurrent, storyConfig.contextHash);
+    $('story-panel').open = true;
+  }));
   bind('story-publish', () => operateStory(async () => {
     const roomId = stmpClient.roomId;
     const bundle = await stmpClient.adapter.buildStoryBundle($('mvu-mode').value);
@@ -699,27 +994,29 @@ function mountPanel() {
     storyPreview = { ...preview, result };
     stmpClient.acknowledgeStoryBundle(preview.hash, result.matched);
   }));
-  bind('story-import', () => operateStory(async () => {
+  bind('story-import', () => switchGeneration(async (assertSwitch) => {
     const preview = storyPreview;
-    if (!preview || stmpClient.snapshot?.round.state !== 'LOBBY') throw new Error('请在准备室检查并导入剧情包');
+    if (!preview) throw new Error('请先检查房间剧情包');
     preview.assertCurrent();
-    if (!globalThis.confirm(`导入房主发布的「${preview.bundle.card.name}」，并为当前联机聊天使用该角色卡和预设？随包提供的生成正则会在该角色卡上启用。`)) return;
+    const lobby = stmpClient.snapshot.round.state === 'LOBBY';
+    const confirmation = lobby
+      ? `导入房主发布的「${preview.bundle.card.name}」，并为当前联机聊天使用该角色卡和预设？随包提供的生成正则会在该角色卡上启用。`
+      : `为当前联机聊天应用房主发布的预设${preview.bundle.storyConfig.presetSummary ? `「${preview.bundle.storyConfig.presetSummary}」` : ''}？`;
+    if (!globalThis.confirm(confirmation)) return;
     const assertCurrent = () => {
       preview.assertCurrent();
-      if (stmpClient.snapshot.round.state !== 'LOBBY') throw new Error('房间已开局，请先重新检查剧情配置');
+      if (!lobby) assertSwitch();
+      else if (stmpClient.snapshot.round.state !== 'LOBBY') throw new Error('房间已开局，请先重新检查剧情配置');
     };
-    storyImporting = true;
-    render();
-    try {
-      const result = await stmpClient.adapter.installStoryBundle(preview.bundle, preview.hash, preview.roomId, assertCurrent);
-      await stmpClient.syncChat();
-      assertCurrent();
-      storyPreview = { ...preview, result };
-      stmpClient.persistSession();
-      stmpClient.acknowledgeStoryBundle(preview.hash, result.matched);
-    } finally {
-      storyImporting = false;
-    }
+    const result = lobby
+      ? await stmpClient.adapter.installStoryBundle(preview.bundle, preview.hash, preview.roomId, assertCurrent)
+      : await stmpClient.adapter.installUpdatedRoomPreset(preview.bundle, preview.hash, assertCurrent);
+    if (lobby) await stmpClient.syncChat();
+    assertCurrent();
+    assertSwitch();
+    storyPreview = { ...preview, result };
+    stmpClient.persistSession();
+    stmpClient.acknowledgeStoryBundle(preview.hash, result.matched);
   }));
   bind('start', async () => {
     const storyConfig = { ...await stmpClient.adapter.readStoryContext(), mvuMode: $('mvu-mode').value };
@@ -744,17 +1041,31 @@ function mountPanel() {
   bind('lock', () => send('room.lock', { locked: !stmpClient.snapshot.locked }));
   bind('force-lock', () => send('round.force_lock', roundDetails()));
   bind('force-pass', () => send('round.force_pass', { ...roundDetails(), targetMemberId: $('target-member').value }));
-  bind('transfer', () => send('room.transfer_host', { memberId: $('target-member').value }));
-  bind('kick', () => send('room.kick', { memberId: $('target-member').value }));
-  bind('config', async () => send('config.update', {
-    apiMode: $('api-mode').value,
-    assignedExecutorId: $('api-mode').value === 'assigned' ? $('target-member').value : null,
-    turnMode: $('turn-mode').value,
-    allowSceneSplit: $('allow-split').checked,
-    roundTimeoutSec: Number($('timeout').value),
-    hostGraceSec: Number($('grace').value),
-    storyConfig: { ...await stmpClient.adapter.readStoryContext(), mvuMode: $('mvu-mode').value },
-  }));
+  bind('target-member', render, 'change');
+  bind('api-mode', render, 'change');
+  bind('mvu-mode', render, 'change');
+  for (const [id, type, prompt] of [['transfer', 'room.transfer_host', '确定将房主转让给'], ['kick', 'room.kick', '确定从房间移出']]) {
+    bind(id, () => {
+      const target = stmpClient.snapshot.members.find((member) => member.memberId === $('target-member').value);
+      if (target && globalThis.confirm(`${prompt}「${target.displayName}」？`)) send(type, { memberId: target.memberId });
+    });
+  }
+  bind('config', async () => {
+    const config = stmpClient.snapshot.config;
+    const mvuMode = $('mvu-mode').value;
+    if (config.storyBundleHash && mvuMode !== (config.storyConfig?.mvuMode ?? 'none')) {
+      throw new Error('请从剧情包发布更新后的变量模式');
+    }
+    send('config.update', {
+      apiMode: $('api-mode').value,
+      assignedExecutorId: $('api-mode').value === 'assigned' ? $('assigned-member').value || null : null,
+      turnMode: $('turn-mode').value,
+      allowSceneSplit: $('allow-split').checked,
+      roundTimeoutSec: Number($('timeout').value),
+      hostGraceSec: Number($('grace').value),
+      storyConfig: config.storyBundleHash ? undefined : { ...await stmpClient.adapter.readStoryContext(), mvuMode },
+    });
+  });
   bind('scene-create', () => send('scene.create', { name: $('scene-name').value.trim() }));
   bind('scene-move', () => send('scene.move', { memberId: $('target-member').value, targetSceneId: $('target-scene').value }));
   bind('scene-request', () => send('scene.request_move', { targetSceneId: $('view-scene').value }));
@@ -797,6 +1108,7 @@ function mountPanel() {
     });
   };
   stmpClient.onChange(render);
+  $('generation-settings').addEventListener('toggle', render);
   doc.addEventListener('click', capture, true);
   doc.addEventListener('keydown', capture, true);
   doc.addEventListener('submit', capture, true);
@@ -823,8 +1135,12 @@ function mountPanel() {
       render();
     });
   });
-  if (ctx?.chatId) void stmpClient.restore();
-  else if (events?.APP_READY) ctx.eventSource.once(events.APP_READY, () => void stmpClient.restore());
+  if (events?.MORE_MESSAGES_LOADED) ctx.eventSource.on(events.MORE_MESSAGES_LOADED, () => {
+    stmpClient.adapter.renderSceneMessages(stmpClient.snapshot, stmpClient.memberId);
+  });
+  const restoreSession = () => void stmpClient.restore().then(() => render());
+  if (ctx?.chatId) restoreSession();
+  else if (events?.APP_READY) ctx.eventSource.once(events.APP_READY, restoreSession);
 }
 
 if (globalThis.document?.readyState === 'loading') {

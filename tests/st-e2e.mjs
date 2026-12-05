@@ -9,6 +9,7 @@ const browser = await chromium.launch({ executablePath: STMP_BROWSER_EXECUTABLE,
 const stUrls = (process.env.STMP_TEST_ST_URLS ?? 'http://127.0.0.1:18571,http://127.0.0.1:18572').split(',');
 const roomUrl = process.env.STMP_TEST_ROOM_URL ?? 'ws://127.0.0.1:18573';
 const testStoryBundle = process.env.STMP_TEST_STORY_BUNDLE === '1';
+const alternatePreset = 'STMP Alternate Fixture';
 const requireHelper = process.env.STMP_TEST_HELPER === '1';
 const requireMvu = process.env.STMP_TEST_MVU === '1';
 const zodScript = process.env.STMP_TEST_MVU_ZOD_SCRIPT;
@@ -60,7 +61,9 @@ try {
     }
     await page.route('**/api/backends/chat-completions/generate', async (route) => {
       requests.push({ index, body: route.request().postDataJSON() });
-      if (requests.length === 4) await new Promise((resolve) => { releaseModelResponse = resolve; });
+      if ((testStoryBundle && requests.length === 1) || requests.length === 4) {
+        await new Promise((resolve) => { releaseModelResponse = resolve; });
+      }
       const balance = 100 - (requests.length >= 5 ? requests.length - 1 : requests.length) * 10;
       const html = requireHelper ? '\n```html\n<html><body><div id="fixture-status">状态栏夹具</div></body></html>\n```' : '';
       const update = requireMvu ? `\n<UpdateVariable>\n_.set('gold', ${balance + 10}, ${balance});\n</UpdateVariable>` : '';
@@ -87,7 +90,7 @@ try {
       await page.locator('dialog[open] .popup-button-ok').first().click();
     }
     await ready;
-    await page.evaluate(async ({ endpoint, book, card, fixtureRole, hasModel }) => {
+    await page.evaluate(async ({ endpoint, book, card, fixtureRole, hasModel, alternatePreset }) => {
       const core = await import('/script.js');
       const { oai_settings } = await import('/scripts/openai.js');
       const { stmpClient } = await import('/scripts/extensions/third-party/st-multiplayer/src/index.js');
@@ -128,12 +131,25 @@ try {
         regex.allowScopedScripts(selected.characters[selected.characterId]);
       }
       core.changeMainAPI('openai');
+      if (fixtureRole === 'host') {
+        const ctx = globalThis.SillyTavern.getContext();
+        const manager = ctx.getPresetManager('openai');
+        const selected = manager.getSelectedPresetName();
+        const preset = manager.getCompletionPresetByName(selected);
+        const { getPresetApplicationPromise } = await import('/scripts/openai.js');
+        await stmpClient.adapter.applyStoryPreset(ctx, async () => {
+          await manager.savePreset(alternatePreset, { ...structuredClone(preset), temperature: 0.41 });
+          await getPresetApplicationPromise();
+          await manager.selectPreset(manager.findPreset(selected));
+        });
+      }
       oai_settings.chat_completion_source = 'openai';
       oai_settings.stream_openai = false;
       if (fixtureRole) oai_settings.temp_openai = fixtureRole === 'host' ? 0.73 : 0.33;
       core.setOnlineStatus(hasModel ? 'valid' : 'no_connection');
       document.querySelector('#stmp-ws-url').value = endpoint;
-    }, { endpoint: roomUrl, book: worldBook, card: characterCard, fixtureRole: testStoryBundle ? (index ? 'guest' : 'host') : null, hasModel: index === 0 });
+    }, { endpoint: roomUrl, book: worldBook, card: characterCard, fixtureRole: testStoryBundle ? (index ? 'guest' : 'host') : null,
+      hasModel: index === 0, alternatePreset });
     if (requireHelper) await page.waitForFunction(() => typeof globalThis.TavernHelper?.getVariables === 'function');
     if (requireMvu) {
       const scriptPath = process.env.STMP_TEST_MVU_SCRIPT;
@@ -165,7 +181,7 @@ try {
   const [host, guest] = pages;
   const original = await Promise.all(pages.map((page) => page.evaluate(() => {
     const ctx = globalThis.SillyTavern.getContext();
-    return { id: ctx.chatId, count: ctx.chat.length };
+    return { id: ctx.chatId, count: ctx.chat.length, preset: ctx.getPresetManager('openai').getSelectedPresetName() };
   })));
   assert.equal(await host.locator('#stmp-root').isHidden(), true);
   assert.equal(await guest.locator('#stmp-root').isHidden(), true);
@@ -177,10 +193,21 @@ try {
   await host.locator('#stmp-display-name').fill('测试房主');
   await guest.locator('#stmp-display-name').fill('测试队友');
   await click(host, 'create-btn');
-  await host.waitForFunction(() => globalThis.__stmpTestClient.snapshot?.inviteCode);
+  await host.locator('#stmp-copy-invite').waitFor();
+  assert.equal(await host.locator('#stmp-start').isDisabled(), true);
+  assert.match(await host.locator('#stmp-start-checks').textContent(), /至少两位在线/);
   const { inviteCode } = await state(host);
-  await guest.locator('#stmp-invite-input').evaluate((element, value) => { element.value = value; }, inviteCode);
-  await click(guest, 'join-btn');
+  await host.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+  await host.locator('#stmp-copy-invite').click();
+  await host.locator('#stmp-invite-status').waitFor();
+  const invitation = await host.evaluate(() => navigator.clipboard.readText());
+  assert.equal(invitation, `STMP ${new URL(roomUrl).href} ${inviteCode}`);
+  await guest.locator('#stmp-invite-input').fill(`STMP ${new URL(roomUrl).href} AB_C-DE1`);
+  await guest.locator('#stmp-invite-input').dispatchEvent('change');
+  assert.equal(await guest.locator('#stmp-invite-input').inputValue(), 'AB_C-DE1');
+  await guest.locator('#stmp-ws-url').fill('ws://127.0.0.1:1');
+  await guest.locator('#stmp-invite-input').fill(invitation);
+  await guest.locator('#stmp-join-btn').tap();
   if (testStoryBundle) {
     await host.waitForFunction(() => !document.querySelector('#stmp-story-publish').disabled && globalThis.__stmpTestClient.snapshot?.members.length === 2);
     if (requireMvu) await host.locator('#stmp-mvu-mode').evaluate((element, mode) => { element.value = mode; }, zodScript ? 'mvu-zod' : 'mvu');
@@ -201,7 +228,7 @@ try {
     assert.equal(await guest.locator('#stmp-error').textContent(), '');
     assert.equal((await guest.locator('#stmp-story-diff').textContent()).split('一致').length - 1, 4);
     assert.equal(await guest.evaluate(() => globalThis.SillyTavern.getContext().name2), '海岸车站主持人');
-    await host.waitForFunction(() => !document.querySelector('#stmp-start').disabled);
+    await host.waitForFunction(() => !document.querySelector('#stmp-start-checks').textContent.includes('检查本地配置'));
   }
   for (const page of pages) {
     await page.waitForFunction(() => !document.querySelector('#stmp-opt-in').disabled && globalThis.__stmpTestClient.snapshot?.members.length === 2);
@@ -214,8 +241,24 @@ try {
     const client = globalThis.__stmpTestClient;
     return client.snapshot.members.find((member) => member.memberId === client.memberId)?.api.contextHash;
   });
+  await host.waitForFunction(() => !document.querySelector('#stmp-start').disabled);
   assert.equal(await guest.evaluate(() => globalThis.SillyTavern.getContext().onlineStatus), 'no_connection');
   await guest.locator('#stmp-close-panel').tap();
+  const oocText = '场外问一句，<b>大家准备好了吗？</b>';
+  await host.getByText('场外聊天', { exact: true }).click();
+  await host.locator('#stmp-ooc-input').fill(oocText);
+  await host.locator('#stmp-ooc-send').click();
+  for (const page of pages) {
+    await page.waitForFunction(() => {
+      const bullet = document.querySelector('.stmp-ooc-overlay:popover-open .stmp-ooc-bullet');
+      return bullet && bullet.getBoundingClientRect().right < innerWidth;
+    });
+    const bullet = page.locator('.stmp-ooc-bullet');
+    assert.match(await bullet.locator('strong').textContent(), /^测试房主.*：$/);
+    assert.equal(await bullet.locator('span').textContent(), oocText);
+    assert.equal(await bullet.locator('b').count(), 0);
+    assert.ok((await page.locator('#stmp-ooc-log').textContent()).includes(oocText));
+  }
   await submit(guest, '开局前的草稿', 'tap');
   await guest.getByRole('status').filter({ hasText: '等待房主开始游戏' }).waitFor();
   assert.equal(await guest.locator('#send_textarea').inputValue(), '开局前的草稿');
@@ -258,7 +301,20 @@ try {
   assert.equal(requests.length, 0, 'the room waits for the other player');
   assert.match(await host.locator('#stmp-room-time').textContent(), /等待提交 \d+ 秒/);
   await submit(guest, '我敲三下门。', 'tap');
-  await Promise.all(pages.map((page) => waitTurn(page, 2)));
+  if (testStoryBundle) {
+    await host.waitForFunction(() => globalThis.__stmpTestClient.snapshot.round.state === 'GENERATING');
+    await openPanel(host);
+    await click(host, 'prepare-switch');
+    await guest.waitForFunction(() => globalThis.__stmpTestClient.snapshot.round.pauseAfterGeneration);
+    assert.equal(requests.length, 1);
+    releaseModelResponse();
+    await Promise.all(pages.map((page) => page.waitForFunction(() => {
+      const { snapshot } = globalThis.__stmpTestClient;
+      return snapshot.round.roundId === 2 && snapshot.round.state === 'PAUSED';
+    })));
+  } else {
+    await Promise.all(pages.map((page) => waitTurn(page, 2)));
+  }
   assert.equal(requests.length, 1);
   assert.equal(requests[0].index, 0);
   assert.ok(JSON.stringify(requests[0].body.messages).includes('我在车站拿起地图。'));
@@ -288,10 +344,54 @@ try {
   await guest.evaluate(async () => (await import('/script.js')).setOnlineStatus('valid'));
   await openPanel(guest, 'tap');
   await click(guest, 'opt-in');
-  await guest.locator('#stmp-close-panel').tap();
   await host.waitForFunction((id) => globalThis.__stmpTestClient.snapshot.members.find((member) => member.memberId === id)?.api.optIn, guestId);
+  let expectedModel;
+  if (testStoryBundle) {
+    const previousHash = (await state(host)).config.storyBundleHash;
+    await host.locator('#stmp-generation-settings summary').click();
+    await host.locator('#stmp-room-preset').selectOption(alternatePreset);
+    host.once('dialog', (dialog) => dialog.accept());
+    await click(host, 'switch-preset');
+    await guest.waitForFunction((hash) => globalThis.__stmpTestClient.snapshot.config.storyBundleHash !== hash ||
+      document.querySelector('#stmp-error').textContent, previousHash);
+    assert.equal(await host.locator('#stmp-error').textContent(), '');
+    await click(guest, 'story-check');
+    await guest.waitForFunction(() => !document.querySelector('#stmp-story-import').disabled && !document.querySelector('#stmp-story-import').hidden);
+    guest.once('dialog', (dialog) => dialog.accept());
+    await click(guest, 'story-import');
+    await guest.waitForFunction(() => {
+      const client = globalThis.__stmpTestClient;
+      return client.snapshot.members.find((member) => member.memberId === client.memberId)?.storyBundleHash === client.snapshot.config.storyBundleHash;
+    });
+    assert.equal(await guest.locator('#stmp-error').textContent(), '');
+    const profile = await guest.evaluate(() => {
+      const ctx = globalThis.SillyTavern.getContext();
+      const model = Array.from(document.querySelector('#model_openai_select').options)
+        .find((option) => /^gpt-4o(?:-mini)?$/.test(option.value) && option.value !== ctx.getChatCompletionModel()).value;
+      const id = crypto.randomUUID();
+      const profile = { id, name: `STMP connection fixture ${id.slice(0, 8)}`, mode: 'cc', model };
+      ctx.extensionSettings.connectionManager.profiles.push(profile);
+      document.querySelector('#connection_profiles').add(new Option(profile.name, profile.id));
+      return profile;
+    });
+    expectedModel = profile.model;
+    await guest.locator('#stmp-generation-settings summary').tap();
+    await guest.locator('#stmp-connection-profile').selectOption(profile.id);
+    await click(guest, 'switch-profile');
+    await host.waitForFunction(({ id, model }) =>
+      globalThis.__stmpTestClient.snapshot.members.find((member) => member.memberId === id)?.api.modelLabel === model,
+    { id: guestId, model: expectedModel });
+    await guest.waitForFunction(() => !globalThis.__stmpTestClient.adapter.changingGenerationSettings);
+    assert.equal(await guest.locator('#stmp-error').textContent(), '');
+  }
+  await guest.locator('#stmp-close-panel').tap();
   await host.evaluate((member) => globalThis.__stmpTestClient.send('config.update', { apiMode: 'assigned', assignedExecutorId: member }), guestId);
   await guest.waitForFunction(() => globalThis.__stmpTestClient.snapshot.config.apiMode === 'assigned');
+  if (testStoryBundle) {
+    await click(host, 'resume');
+    await host.locator('#stmp-close-panel').click();
+    await waitTurn(guest, 2);
+  }
   const guestAction = host.locator('#stmp-round-actions').getByRole('listitem').filter({ hasText: '测试队友' });
   await guest.locator('#stmp-pass-btn').tap();
   await guestAction.getByText('本轮跳过', { exact: true }).waitFor();
@@ -300,12 +400,48 @@ try {
   await submit(host, '我收好地图。');
   await Promise.all(pages.map((page) => waitTurn(page, 3)));
   assert.deepEqual(requests.map((request) => request.index), [0, 1]);
+  if (testStoryBundle) {
+    assert.equal(requests[1].body.model, expectedModel);
+    assert.equal(requests[1].body.temperature, 0.41);
+  }
 
+  await guest.locator('.stmp-ooc-overlay').waitFor({ state: 'hidden', timeout: 12_000 });
   await guest.evaluate(() => globalThis.__stmpTestClient.ws.close());
   await guest.waitForFunction(() => globalThis.__stmpTestClient.syncing);
   await waitTurn(guest, 3);
+  assert.equal(await guest.locator('.stmp-ooc-bullet').count(), 0);
+  assert.ok((await guest.locator('#stmp-ooc-log').textContent()).includes(oocText));
   assert.equal(await guest.evaluate(() => globalThis.SillyTavern.getContext().chat.filter((message) => message.extra?.stmp).length), 4);
   if (requireMvu) assert.equal((await state(guest)).latestVariables?.data.stat_data.gold, 80);
+
+  await openPanel(host);
+  await host.locator('#stmp-park-room').click();
+  await host.locator('#stmp-wake-room').waitFor();
+  await openPanel(guest, 'tap');
+  await guest.locator('#stmp-step-away').tap();
+  await guest.locator('#stmp-return-room').waitFor();
+  assert.equal(await guest.evaluate(() => sessionStorage.getItem('stmp.session')), null);
+  await host.waitForFunction(() => document.querySelector('#stmp-wake-room').disabled);
+  await guest.locator('#stmp-return-room').tap();
+  await guest.waitForFunction((memberId) => {
+    const client = globalThis.__stmpTestClient;
+    return !client.syncing && client.snapshot?.parked && client.memberId === memberId;
+  }, guestId);
+  if (testStoryBundle) {
+    // ST can discard the fixture's simulated online status while applying a preset. Restore the mocked connection before continuing.
+    for (const page of pages) {
+      await page.evaluate(async () => (await import('/script.js')).setOnlineStatus('valid'));
+      await click(page, 'refresh-api');
+    }
+    await host.waitForFunction(() => {
+      const { snapshot } = globalThis.__stmpTestClient;
+      return snapshot.members.every((member) => member.api.contextHash === snapshot.config.storyConfig.contextHash);
+    });
+  }
+  await host.locator('#stmp-wake-room').click();
+  await Promise.all(pages.map((page) => waitTurn(page, 3)));
+  await guest.locator('#stmp-close-panel').tap();
+  await host.locator('#stmp-close-panel').click();
 
   await host.evaluate(() => globalThis.__stmpTestClient.send('scene.create', { name: '月台' }));
   await host.waitForFunction(() => globalThis.__stmpTestClient.snapshot.scenes.some((scene) => scene.name === '月台'));
@@ -322,6 +458,19 @@ try {
   assert.deepEqual(requests.map((request) => request.index), [0, 1, 0]);
   assert.ok(JSON.stringify(requests[2].body.messages).includes(splitScene));
   assert.equal((await state(guest)).messages.at(-1).extra.sceneOutputs[splitScene], platformOutput);
+  const guestScene = guest.locator('#chat .stmp-scene-output').last();
+  const hostScene = host.locator('#chat .stmp-scene-output').last();
+  await guestScene.waitFor();
+  assert.deepEqual(await guestScene.locator(':scope > p').allTextContents(), [publicStory, platformStory]);
+  assert.deepEqual(await hostScene.locator(':scope > p').allTextContents(), [publicStory, '候车厅亮起一盏灯。']);
+  const otherScene = guestScene.getByText('候车厅亮起一盏灯。', { exact: true });
+  assert.equal(await otherScene.isHidden(), true);
+  await guestScene.getByText('其他场景', { exact: true }).tap();
+  await otherScene.waitFor();
+  const rawScene = guest.locator('#chat .stmp-scene-output + .mes_text').last();
+  assert.equal(await rawScene.isHidden(), true);
+  await guestScene.getByRole('button', { name: '展开原始楼层' }).tap();
+  await rawScene.waitFor();
   await openPanel(guest, 'tap');
   await guest.getByText('场景历史', { exact: true }).tap();
   const history = guest.locator('#stmp-scene-history > div');
@@ -372,7 +521,8 @@ try {
   for (const [index, page] of pages.entries()) {
     await page.waitForFunction((expected) => {
       const ctx = globalThis.SillyTavern.getContext();
-      return ctx.chatId === expected.id && ctx.chat.length === expected.count;
+      return ctx.chatId === expected.id && ctx.chat.length === expected.count &&
+        ctx.getPresetManager('openai').getSelectedPresetName() === expected.preset;
     }, original[index]);
   }
   await guest.evaluate(async () => (await import('/script.js')).setOnlineStatus('no_connection'));
@@ -381,7 +531,7 @@ try {
     return !button.closest('.stmp-composer-active') && getComputedStyle(button).display === 'none';
   });
   assert.equal(await guest.locator('#stmp-composer').isHidden(), true);
-  console.log(`PASS two ST instances, wand menu, live named actions, desktop Enter, mobile send without a local API, draft preservation, native composer restored on leave. Four commits and one canceled request (${requests.map((request) => request.index).join(', ')}). Story bundle=${testStoryBundle} Helper=${requireHelper} MVU=${requireMvu} MVU-Zod=${Boolean(zodScript)}`);
+  console.log(`PASS two ST instances, shareable invites, lobby checks, parked-room resume, inline scene views, named OOC overlays, and four authoritative commits. Requests: ${requests.map((request) => request.index).join(', ')}. Story bundle=${testStoryBundle} Helper=${requireHelper} MVU=${requireMvu} MVU-Zod=${Boolean(zodScript)}`);
 } finally {
   releaseModelResponse?.();
   for (const page of pages) {
